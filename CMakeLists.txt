@@ -30,7 +30,16 @@ if(MSVC)
         _CRT_NONSTDC_NO_WARNINGS)
 endif()
 
-option(IVPLUGIN_BUILD_TESTS "Build the client link/smoke test" ON)
+# Only a standalone build gets the test by default: a consumer that adds this
+# repository with add_subdirectory must not see a test it never builds appear in
+# its own ctest run.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(IVPLUGIN_BUILD_TESTS_DEFAULT ON)
+else()
+    set(IVPLUGIN_BUILD_TESTS_DEFAULT OFF)
+endif()
+option(IVPLUGIN_BUILD_TESTS "Build the client link/smoke test"
+    ${IVPLUGIN_BUILD_TESTS_DEFAULT})
 
 # Consumers (ImageViewer, ivplugin-host) set this in their own scope so one SDK
 # checkout is shared instead of cloned twice.
