@@ -22,6 +22,27 @@
 
 #include "imageplugin/configs.h"
 
+// Arena helpers implemented by the host runtime (the host.h implementation in
+// this library, not part of the pinned SDK). They hand out regions of the shared
+// arena so the application can write pixels exactly where the sandbox will read
+// them. A region stays valid until it is released; the arena is only rewound
+// once every region is gone.
+//
+// Declared at global scope because IvpHost is a C type from imageplugin/host.h,
+// and the definitions have C linkage.
+struct IvpHost;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void* ivp_host_arena_alloc(IvpHost* host, size_t size);
+void ivp_host_arena_free(IvpHost* host, void* ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
 namespace Application
 {
     namespace Plugins

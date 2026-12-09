@@ -23,10 +23,11 @@ repository ships no executable.
 ## Layout
 
 ```
-include/imageplugin_client.h   ImagePluginClient, PluginRegistry, op parameter structs
+include/imageplugin_client.h   ImagePluginClient, PluginRegistry, op parameter
+                               structs, arena allocator (ivp_host_arena_*)
 include/plugin_format.h        IVP_FORMAT_* rules for the format-convert op
-include/plugin_wire_ext.h      Wire extensions on top of the SDK protocol
-                               (streamed outputs, shared arena)
+include/plugin_wire_ext.h      Compatibility shim: re-exports the SDK's
+                               <imageplugin/wire_ext.h>
 include/ivplugin_log.h         LOGI/LOGE shim: consumer log.h or stderr
 src/imageplugin_host.cpp       host.h implementation: process, pipes, arena, framing
 src/imageplugin_client.cpp     High-level client on top of it
@@ -110,8 +111,9 @@ a headless consumer can ignore it.
 
 ## Wire extensions
 
-`plugin_wire_ext.h` carries flags that are not in the pinned SDK yet. They are
-negotiated, never assumed:
+The negotiated transport bits live in the contract now:
+`<imageplugin/wire_ext.h>` (SDK 1.1.0). This repository re-exports them through
+`plugin_wire_ext.h` for older sources; new code should include the SDK header.
 
 | Flag | Direction | Meaning |
 |------|-----------|---------|
@@ -121,6 +123,10 @@ negotiated, never assumed:
 | `IVP_ACK_FLAG_SHARED_ARENA` | sandbox -> client | Sandbox can map the arena section |
 | `IVP_MSG_ATTACH` | client -> sandbox | Map this section once, before the first `INVOKE` |
 
+Handing regions out of the mapped section is host runtime behaviour, not
+protocol: `ivp_host_arena_alloc` / `ivp_host_arena_free` are declared by
+`imageplugin_client.h`.
+
 ## Compatibility
 
 - This library and the `ivplugin-host` sandbox are two halves of one protocol.
@@ -128,8 +134,11 @@ negotiated, never assumed:
   advertises the matching `HELLO_ACK` bit, so an older sandbox silently keeps the
   previous transport instead of failing.
 - Wire structs are fixed-width, `struct_size`-versioned and append-only.
-- The protocol version and the plugin ABI come from image-plugin-sdk; do not fork
-  them here. Additive behaviour belongs in `plugin_wire_ext.h`, negotiated.
+- The protocol version, the plugin ABI and the extension bits come from
+  image-plugin-sdk; do not fork them here. Additive behaviour belongs in
+  `<imageplugin/wire_ext.h>` and is negotiated, never assumed.
+- Neither half includes the other repository: the sandbox compiles against the
+  SDK alone.
 - The sandbox reserves stdout for protocol bytes; diagnostics go to stderr.
 
 ## License

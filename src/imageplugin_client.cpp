@@ -5,7 +5,7 @@
 #include "imageplugin/types.h"
 #include "ivplugin_log.h"
 #include "plugin_format.h"
-#include "plugin_wire_ext.h"
+#include <imageplugin/wire_ext.h>
 
 #include <cstddef>
 #include <cstdlib>

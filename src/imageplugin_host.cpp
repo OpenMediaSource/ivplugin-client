@@ -5,7 +5,7 @@
 // file speaks the framed protocol from imageplugin/process.h and exposes the
 // synchronous invoke API from imageplugin/host.h.
 //
-// Transfer strategy (see plugin_wire_ext.h):
+// Transfer strategy (see <imageplugin/wire_ext.h>):
 //   * Input pixel bytes are written straight from the caller's buffer to the
 //     pipe - there is no staging copy on this side.
 //   * Output descriptors travel without their capacity bytes; the sandbox
@@ -20,7 +20,7 @@
 
 #include "imageplugin/host.h"
 #include "imageplugin/process.h"
-#include "plugin_wire_ext.h"
+#include <imageplugin/wire_ext.h>
 
 #include <atomic>
 #include <chrono>
@@ -1262,10 +1262,10 @@ void ivp_host_destroy(IvpHost* host)
 }
 
 // ---------------------------------------------------------------------------
-// Arena allocation (ImageViewer extension, see plugin_wire_ext.h)
+// Arena allocation (host runtime API, declared by imageplugin_client.h)
 // ---------------------------------------------------------------------------
 
-void* ivp_host_arena_alloc(IvpHost* host, size_t size)
+extern "C" void* ivp_host_arena_alloc(IvpHost* host, size_t size)
 {
     if (host == nullptr || !host->arenaReady || size == 0)
         return nullptr;
@@ -1281,7 +1281,7 @@ void* ivp_host_arena_alloc(IvpHost* host, size_t size)
     return host->arenaBase + offset;
 }
 
-void ivp_host_arena_free(IvpHost* host, void* ptr)
+extern "C" void ivp_host_arena_free(IvpHost* host, void* ptr)
 {
     if (host == nullptr || ptr == nullptr)
         return;
