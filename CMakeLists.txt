@@ -30,16 +30,15 @@ if(MSVC)
         _CRT_NONSTDC_NO_WARNINGS)
 endif()
 
-# Only a standalone build gets the test by default: a consumer that adds this
-# repository with add_subdirectory must not see a test it never builds appear in
-# its own ctest run.
+# Only a standalone build gets the test: a consumer that adds this repository
+# with add_subdirectory must not see a test it never builds show up as "Not Run"
+# in its own ctest output. Guarding the whole block (instead of defaulting the
+# option) also survives a stale ON value left in the consumer's cache.
+set(IVPLUGIN_TOP_LEVEL FALSE)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    set(IVPLUGIN_BUILD_TESTS_DEFAULT ON)
-else()
-    set(IVPLUGIN_BUILD_TESTS_DEFAULT OFF)
+    set(IVPLUGIN_TOP_LEVEL TRUE)
 endif()
-option(IVPLUGIN_BUILD_TESTS "Build the client link/smoke test"
-    ${IVPLUGIN_BUILD_TESTS_DEFAULT})
+option(IVPLUGIN_BUILD_TESTS "Build the client link/smoke test" ${IVPLUGIN_TOP_LEVEL})
 
 # Consumers (ImageViewer, ivplugin-host) set this in their own scope so one SDK
 # checkout is shared instead of cloned twice.
@@ -76,7 +75,7 @@ target_include_directories(imageplugin_runtime PUBLIC
 # Links the library and initialises the client without a sandbox on disk: proves
 # the library has no leftover application dependency and that the stderr log
 # shim links on its own.
-if(IVPLUGIN_BUILD_TESTS)
+if(IVPLUGIN_TOP_LEVEL AND IVPLUGIN_BUILD_TESTS)
     enable_testing()
     add_executable(ivplugin-client-smoke tests/client_smoke.cpp)
     target_link_libraries(ivplugin-client-smoke PRIVATE imageplugin_runtime)
