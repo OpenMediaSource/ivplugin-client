@@ -25,13 +25,16 @@ repository ships no executable.
 ```
 include/imageplugin_client.h   ImagePluginClient, PluginRegistry, op parameter
                                structs, arena allocator (ivp_host_arena_*)
-include/plugin_format.h        IVP_FORMAT_* rules for the format-convert op
-include/plugin_wire_ext.h      Compatibility shim: re-exports the SDK's
+include/plugin_manifest.h       plugins.conf parser (sections, paths, priorities)
+include/plugin_format.h         IVP_FORMAT_* rules for the format-convert op
+include/plugin_wire_ext.h       Compatibility shim: re-exports the SDK's
                                <imageplugin/wire_ext.h>
-include/ivplugin_log.h         LOGI/LOGE shim: consumer log.h or stderr
-src/imageplugin_host.cpp       host.h implementation: process, pipes, arena, framing
-src/imageplugin_client.cpp     High-level client on top of it
-tests/client_smoke.cpp         Links the library and checks a clean failure path
+include/ivplugin_log.h          LOGI/LOGE shim: consumer log.h or stderr
+src/imageplugin_host.cpp        host.h implementation: process, pipes, arena, framing
+src/imageplugin_client.cpp      High-level multi-plugin dispatcher on top of it
+src/plugin_manifest.cpp         Manifest parsing and opcode-name resolution
+tests/client_smoke.cpp          Links the library and checks a clean failure path
+tests/plugin_manifest_test.cpp  Manifest syntax, path resolution and warnings
 ```
 
 One CMake target, plus an alias:
@@ -72,15 +75,48 @@ target_include_directories(imageplugin_runtime PRIVATE <path-to-log-h>)
 Without `IVPLUGIN_USE_EXTERNAL_LOG` the library writes to stderr, which is what a
 standalone tool or a test wants.
 
-At runtime the library looks for two files:
+At runtime the library discovers a list of plugins. Each entry owns its own
+`IvpHost` sandbox, so one plugin crashing or timing out does not take the others
+down with it.
 
-1. sandbox: `IMAGEVIEWER_PLUGIN_SANDBOX`, otherwise `ivplugin-host[.exe]` next to
-   the application binary;
-2. plugin: `IMAGEVIEWER_PLUGIN_DLL`, otherwise `IMAGEVIEWER_PLUGIN_DIR`, otherwise
+Discovery order:
+
+1. `IMAGEVIEWER_PLUGIN_MANIFEST` (explicit path; missing/invalid is a diagnostic,
+   never a silent fallback);
+2. `<exeDir>/plugins/plugins.conf`;
+3. legacy single-plugin lookup when no manifest exists:
+   `IMAGEVIEWER_PLUGIN_DLL`, otherwise `IMAGEVIEWER_PLUGIN_DIR`, otherwise
    `plugins/imagegl/`, `plugins/` and the application directory.
 
-Both must exist; otherwise `Initialize()` returns false and `LastError()` carries
-the reason (and the searched paths are logged). Nothing throws.
+`plugins.conf` is line-oriented, comment lines start with `#` or `;`, and
+relative paths resolve against `<exeDir>`:
+
+```ini
+[imagegl]
+path=plugins/imagegl/imagegl_plugin.dll
+sandbox=ivplugin-host.exe
+priority=20
+op.scale=30
+
+[other]
+path=plugins/other/other_plugin.dll
+priority=10
+```
+
+- `priority` defaults to `0`; larger values win. Ties keep manifest order.
+- `op.<name>=<priority>` overrides the default priority for one operation.
+  Names are case-insensitive: `format_convert`, `scale`, `denoise`, `restore`,
+  `deblur`, `postprocess`, `watermark`, `sdr2hdr`, `hdr2sdr` (a numeric opcode
+  from 1 to 31 is also accepted).
+- Missing `path=` or syntax warnings appear as a `plugins.conf` diagnostic row in
+  `PluginRegistry` instead of being hidden.
+- Environment overrides: `IMAGEVIEWER_PLUGIN_SANDBOX` overrides the sandbox for
+  every entry; `IMAGEVIEWER_PLUGIN_DLL` overrides the `imagegl` entry or appends
+  it at priority 0.
+
+An unavailable host is retried on the next operation after a 2 second cooldown.
+Nothing throws; failures are reported through return values, out-strings,
+`LastError()` and the per-plugin registry rows.
 
 ## API
 
@@ -96,18 +132,28 @@ if (client.HasOp(IVP_OP_SCALE))      // capabilities reported by the plugin
 ```
 
 Operations: `Scale`, `Restore`, `Denoise`, `Deblur`, `Postprocess`, `Watermark`,
-`Sdr2Hdr`, `Hdr2Sdr`, `FormatConvert`. Invokes are serialized internally;
-`CancelCurrent()` may be called from another thread while one is blocked.
+`Sdr2Hdr`, `Hdr2Sdr`, `FormatConvert`. Each operation selects the highest
+priority available host advertising the matching `IVP_CAP_*` bit; a business
+failure does not silently fall back to a lower-priority plugin, while transport
+failures retire only that sandbox. Hosts can run in parallel; calls on one host
+are serialized. `CancelCurrent()` may be called from another thread while an
+invoke is blocked.
 
 `AllocateArena` / `ReleaseArena` hand out pixels inside a shared arena mapped by
-the sandbox: the plugin reads and writes that memory directly, so the pixels
-never cross a pipe. It returns `nullptr` when the arena is unavailable (Linux, an
-older sandbox, or `IMAGEVIEWER_PLUGIN_ARENA_MB=0`) and the caller falls back to
-ordinary buffers. `IMAGEVIEWER_PLUGIN_ARENA_MB` sizes the arena.
+a sandbox: the plugin reads and writes that memory directly, so the pixels never
+cross a pipe. `AllocateArenaFor(opcode, bytes)` picks the same host that will
+execute `opcode`, so the allocation is owned by the consuming sandbox. Returns
+`nullptr` when the arena is unavailable (Linux, an older sandbox, or
+`IMAGEVIEWER_PLUGIN_ARENA_MB=0`); callers then fall back to ordinary buffers.
+`ReleaseArena` locates the owning host across all live sandboxes.
 
 `PluginRegistry` publishes one entry per plugin for UI consumption (id, name,
-version, path, capabilities, failure reason, reload callback). It is optional:
-a headless consumer can ignore it.
+version, path, priority, capabilities, failure reason, reload callback). It is
+optional: a headless consumer can ignore it. `ReloadPlugin(id)` refreshes one
+entry from the manifest, while an empty id (and the `plugins.conf` diagnostic
+row) performs a full rediscovery; newly added ids in a single-id reload require
+a full reload or restart. `Shutdown()` and `Initialize()` are serialized, and
+reloading keeps the published row visible when the updated entry is invalid.
 
 ## Wire extensions
 

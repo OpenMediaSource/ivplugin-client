@@ -64,6 +64,7 @@ namespace Application
             uint32_t abiVersion = 0;
             uint32_t protocolVersion = 0;
             uint32_t childPid = 0;
+            int32_t priority = 0;
             bool available = false;
             std::string error;
             // Owner-provided reset: drops the sandbox so the next use
@@ -82,6 +83,9 @@ namespace Application
             // swaps it in under its lock, so a concurrent snapshot never sees a
             // half-written entry.
             void Publish(const PluginInfo& info);
+
+            // Remove a row that no longer matches any configured plugin.
+            void Remove(const std::string& id);
 
             // Copy, because the UI walks it while workers may republish an
             // entry after a reload.
@@ -173,6 +177,7 @@ namespace Application
         class ImagePluginClient
         {
         public:
+            ImagePluginClient();
             bool Initialize();
             bool Available() const;
             bool HasOp(uint32_t opcode) const;
@@ -260,21 +265,26 @@ namespace Application
             // fall back to ordinary memory. Release exactly once - the arena is
             // only rewound when every outstanding block is gone.
             unsigned char* AllocateArena(size_t bytes);
+            // Allocate from the sandbox that will receive `opcode`, so the
+            // target is owned by the same host that later processes it. With
+            // opcode 0 this behaves like AllocateArena().
+            unsigned char* AllocateArenaFor(uint32_t opcode, size_t bytes);
             void ReleaseArena(unsigned char* ptr);
 
             // No-ops kept for parity with the old ImageGL reset calls.
             void ResetScale();
             void ResetRestore();
 
+            // Empty id reloads discovery for every plugin; a concrete id
+            // refreshes only that entry. A `plugins.conf` diagnostic row
+            // reloads the entire manifest, while other ids never spawn newly
+            // added entries until a full reload or restart.
+            bool ReloadPlugin(const std::string& id = std::string());
+
             void CancelCurrent();
             void Shutdown();
 
         private:
-            // Initialize() publishes the outcome to the registry; the real
-            // discovery/spawn lives here so every early return is covered.
-            bool InitializeImpl();
-            void PublishInfo();
-
             ImagePluginClientState* state_ = nullptr;
         };
 

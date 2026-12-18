@@ -5,15 +5,24 @@
 #include "imageplugin/types.h"
 #include "ivplugin_log.h"
 #include "plugin_format.h"
+#include "plugin_manifest.h"
 #include <imageplugin/wire_ext.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
+#include <shared_mutex>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -32,31 +41,67 @@ namespace Application
 {
     namespace Plugins
     {
-        struct ImagePluginClientState
+        struct PluginHostState
         {
-            bool initialized = false;
-            bool available = false;
-            uint32_t capabilities = 0;
-            IvpHost* host = nullptr;
-            std::string error;
-            // Identity of the sandbox that is actually running. Kept after a
-            // successful Initialize so the Plugin menu can report what is
-            // loaded instead of re-querying (and possibly respawning) a host.
-            std::string pluginPath;
+            // Discovery/configuration fields are immutable after publication.
+            std::string id;
+            std::string modulePath;
             std::string sandboxPath;
+            int32_t priority = 0;
+            std::map<uint32_t, int32_t> opPriority;
+            bool configured = false;
+            std::string configError;
+
+            // Runtime metadata is atomic so menu queries never queue behind a
+            // blocked sandbox round trip.
+            std::atomic<bool> available{ false };
+            std::atomic<uint32_t> capabilities{ 0 };
+            std::atomic<uint32_t> childPid{ 0 };
+            std::atomic<bool> retiring{ false };
+
+            // Protected by lifecycleMutex. `host` and process creation belong
+            // to the same lifecycle, while invokeMutex serializes calls on it.
+            std::mutex lifecycleMutex;
+            int64_t nextRetryMs = 0;
+
+            std::mutex infoMutex;
+            std::string error;
             std::string pluginName;
             std::string pluginVersion;
             uint32_t protocolVersion = 0;
             uint32_t abiVersion = 0;
-            uint32_t childPid = 0;
+
             std::mutex invokeMutex;
-            // Format pairs that already failed in this process, so a batch does
-            // not pay a sandbox round trip per file. Guarded separately from
-            // invokeMutex so a support query never queues behind a long invoke.
-            // 1 = supported, -1 = known failure.
+            std::shared_mutex handleMutex;
+            IvpHost* host = nullptr;
+
+            // 1 = supported, -1 = known failure for this sandbox instance.
             std::mutex supportMutex;
             std::map<uint64_t, int8_t> convertPairs;
+
+            // Only one thread tears a host down; the others wait for it so a
+            // reload/shutdown never returns while a stale sandbox is alive.
+            std::mutex retireMutex;
+            std::condition_variable retireCv;
+            bool retireInProgress = false;
         };
+
+        struct ImagePluginClientState
+        {
+            ImagePluginClient* owner = nullptr;
+            std::mutex initMutex;
+            bool discovered = false;
+
+            std::mutex hostsMutex;
+            std::vector<std::shared_ptr<PluginHostState>> hosts;
+            std::set<std::string> publishedIds;
+
+            std::mutex errorMutex;
+            std::string error;
+        };
+
+        void PublishHost(ImagePluginClientState* clientState,
+            const std::shared_ptr<PluginHostState>& host);
 
         namespace
         {
@@ -67,6 +112,8 @@ namespace Application
             const char* kPluginFileName = "libimagegl_plugin.so";
             const char* kSandboxFileName = "ivplugin-host";
 #endif
+
+            const int64_t kRetryThrottleMs = 2000;
 
             // Guards the process-wide plugin registry: the UI snapshots it every
             // frame while workers republish entries after a load or reload.
@@ -119,47 +166,270 @@ namespace Application
                 return a + "/" + b;
             }
 
-            // Where the plugin is allowed to sit. The release bundle ships
-            // plugins/imagegl/, but a hand-copied DLL usually ends up either
-            // directly beside the executable or inside a bundle folder that was
-            // extracted as-is. Both are searched: the alternative is an
-            // accelerator menu that stays greyed out with nothing telling the
-            // user which path the host actually looked at.
-            void AppendPluginCandidates(const std::string& exeDir,
-                std::vector<std::string>& candidates)
+            std::string ResolveAgainstExe(const std::string& value,
+                const std::string& exeDir)
             {
-                candidates.push_back(
-                    JoinPath(JoinPath(exeDir, "plugins/imagegl"), kPluginFileName));
-                candidates.push_back(
-                    JoinPath(JoinPath(exeDir, "plugins"), kPluginFileName));
-                candidates.push_back(JoinPath(exeDir, kPluginFileName));
-
-                // <exe>/<bundle-dir>/plugins/imagegl/imagegl_plugin.dll
-                std::error_code ec;
-                for (std::filesystem::directory_iterator it(exeDir, ec), end;
-                    !ec && it != end; it.increment(ec))
-                {
-                    std::error_code typeError;
-                    if (!it->is_directory(typeError) || typeError)
-                        continue;
-                    candidates.push_back(JoinPath(
-                        JoinPath(it->path().string(), "plugins/imagegl"),
-                        kPluginFileName));
-                }
+                if (value.empty())
+                    return std::string();
+                std::filesystem::path path(value);
+                if (!path.is_absolute())
+                    path = std::filesystem::path(exeDir) / path;
+                return path.lexically_normal().string();
             }
 
-            std::string JoinForLog(const std::vector<std::string>& paths)
+            int64_t NowMs()
             {
-                if (paths.empty())
-                    return "(none)";
-                std::string joined;
-                for (const std::string& path : paths)
+                return std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            }
+
+            uint32_t CapabilityBit(uint32_t opcode)
+            {
+                if (opcode == 0 || opcode > 31)
+                    return 0;
+                return 1u << (opcode - 1);
+            }
+
+            bool HasCapability(uint32_t capabilities, uint32_t opcode)
+            {
+                const uint32_t bit = CapabilityBit(opcode);
+                return bit != 0 && (capabilities & bit) != 0;
+            }
+
+            int32_t EffectivePriority(const PluginHostState& host, uint32_t opcode)
+            {
+                if (opcode != 0)
                 {
-                    if (!joined.empty())
-                        joined += ", ";
-                    joined += path;
+                    const std::map<uint32_t, int32_t>::const_iterator it =
+                        host.opPriority.find(opcode);
+                    if (it != host.opPriority.end())
+                        return it->second;
                 }
-                return joined;
+                return host.priority;
+            }
+
+            std::shared_ptr<PluginHostState> MakeHostState(const std::string& id,
+                const std::string& modulePath, const std::string& sandboxPath,
+                int32_t priority,
+                const std::map<uint32_t, int32_t>& opPriority,
+                const std::string& configError)
+            {
+                std::shared_ptr<PluginHostState> host =
+                    std::make_shared<PluginHostState>();
+                host->id = id;
+                host->modulePath = modulePath;
+                host->sandboxPath = sandboxPath;
+                host->priority = priority;
+                host->opPriority = opPriority;
+                host->configured = configError.empty();
+                host->configError = configError;
+                if (!configError.empty())
+                    host->error = configError;
+                return host;
+            }
+
+            std::string ReadHostError(PluginHostState& host)
+            {
+                std::lock_guard<std::mutex> lock(host.infoMutex);
+                return host.error;
+            }
+
+            void SetHostError(const std::shared_ptr<PluginHostState>& host,
+                const std::string& error)
+            {
+                if (host == nullptr)
+                    return;
+                std::lock_guard<std::mutex> lock(host->infoMutex);
+                host->error = error;
+            }
+
+            void SetClientError(ImagePluginClientState* state,
+                const std::string& error)
+            {
+                if (state == nullptr)
+                    return;
+                std::lock_guard<std::mutex> lock(state->errorMutex);
+                state->error = error;
+            }
+
+            void ClearClientError(ImagePluginClientState* state)
+            {
+                if (state == nullptr)
+                    return;
+                std::lock_guard<std::mutex> lock(state->errorMutex);
+                state->error.clear();
+            }
+
+            void AppendReason(std::string& reasons, const std::string& text)
+            {
+                if (text.empty())
+                    return;
+                if (!reasons.empty())
+                    reasons += "; ";
+                reasons += text;
+            }
+
+            void CancelHost(const std::shared_ptr<PluginHostState>& state)
+            {
+                if (state == nullptr)
+                    return;
+                std::shared_lock<std::shared_mutex> handleLock(state->handleMutex);
+                if (state->host != nullptr)
+                    ivp_host_cancel_current(state->host);
+            }
+
+            // Destroy one sandbox without touching the discovery configuration.
+            // `throttle` records the retry cooldown for a transport failure.
+            void RetireHost(const std::shared_ptr<PluginHostState>& host,
+                bool throttle)
+            {
+                if (host == nullptr)
+                    return;
+                {
+                    std::unique_lock<std::mutex> retireLock(host->retireMutex);
+                    if (host->retireInProgress)
+                    {
+                        host->retireCv.wait(retireLock,
+                            [&host]() { return !host->retireInProgress; });
+                        return;
+                    }
+                    host->retireInProgress = true;
+                    host->retiring.store(true);
+                }
+
+                // Wake a blocked invoke first, then wait for its invokeMutex.
+                // StopHost() waits for the child, so it must run without an
+                // active invoke holding the handle lock.
+                CancelHost(host);
+                {
+                    std::lock_guard<std::mutex> lifecycleLock(
+                        host->lifecycleMutex);
+                    std::lock_guard<std::mutex> invokeLock(host->invokeMutex);
+                    {
+                        std::unique_lock<std::shared_mutex> handleLock(
+                            host->handleMutex);
+                        if (host->host != nullptr)
+                        {
+                            ivp_host_shutdown(host->host);
+                            ivp_host_destroy(host->host);
+                            host->host = nullptr;
+                        }
+                    }
+                    host->available.store(false);
+                    host->capabilities.store(0);
+                    host->childPid.store(0);
+                    host->nextRetryMs = throttle ? NowMs() + kRetryThrottleMs : 0;
+                }
+                if (throttle)
+                {
+                    std::lock_guard<std::mutex> infoLock(host->infoMutex);
+                    if (host->error.empty())
+                        host->error = "image plugin sandbox exited";
+                }
+
+                {
+                    std::lock_guard<std::mutex> retireLock(host->retireMutex);
+                    host->retireInProgress = false;
+                    host->retiring.store(false);
+                }
+                host->retireCv.notify_all();
+            }
+
+            bool EnsureHost(const std::shared_ptr<PluginHostState>& host)
+            {
+                if (host == nullptr || !host->configured)
+                    return false;
+                std::lock_guard<std::mutex> lifecycleLock(host->lifecycleMutex);
+                if (host->retiring.load())
+                    return false;
+                if (host->host != nullptr)
+                    return true;
+                if (!host->configError.empty())
+                    return false;
+
+                const int64_t now = NowMs();
+                if (now < host->nextRetryMs)
+                    return false;
+
+                if (!FileExists(host->modulePath))
+                {
+                    host->nextRetryMs = now + kRetryThrottleMs;
+                    const std::string message =
+                        "image plugin not found: " + host->modulePath;
+                    SetHostError(host, message);
+                    LOGE("image plugin: %s not found", host->modulePath.c_str());
+                    return false;
+                }
+                if (!FileExists(host->sandboxPath))
+                {
+                    host->nextRetryMs = now + kRetryThrottleMs;
+                    const std::string message =
+                        "ivplugin-host not found: " + host->sandboxPath;
+                    SetHostError(host, message);
+                    LOGE("image plugin: sandbox %s not found",
+                        host->sandboxPath.c_str());
+                    return false;
+                }
+
+                IvpHostOptions options{};
+                options.struct_size = sizeof(options);
+                options.helper_executable = host->sandboxPath.c_str();
+                options.plugin_path = host->modulePath.c_str();
+                options.connect_timeout_ms = 5000;
+                options.invoke_timeout_ms = 120000;
+                options.max_payload_bytes = 0;
+                options.flags = 0;
+
+                IvpHost* created = nullptr;
+                IvpStatus status = ivp_host_create(&options, &created);
+                if (status != IVP_STATUS_OK || created == nullptr)
+                {
+                    host->nextRetryMs = now + kRetryThrottleMs;
+                    const std::string message =
+                        "failed to start image plugin sandbox (" +
+                        std::to_string(static_cast<int>(status)) + ") for " +
+                        host->modulePath;
+                    SetHostError(host, message);
+                    LOGE("image plugin: sandbox failed to start (%d) for %s",
+                        static_cast<int>(status), host->modulePath.c_str());
+                    return false;
+                }
+
+                IvpHostInfo info{};
+                info.struct_size = sizeof(info);
+                if (ivp_host_info(created, &info) != IVP_STATUS_OK)
+                {
+                    ivp_host_destroy(created);
+                    host->nextRetryMs = now + kRetryThrottleMs;
+                    const std::string message =
+                        "failed to query image plugin: " + host->modulePath;
+                    SetHostError(host, message);
+                    LOGE("image plugin: no info block from %s",
+                        host->modulePath.c_str());
+                    return false;
+                }
+
+                {
+                    std::lock_guard<std::mutex> infoLock(host->infoMutex);
+                    host->error.clear();
+                    host->pluginName = info.plugin_name;
+                    host->pluginVersion = info.plugin_version;
+                    host->protocolVersion = info.protocol_version;
+                    host->abiVersion = info.plugin_abi_version;
+                }
+                {
+                    std::unique_lock<std::shared_mutex> handleLock(
+                        host->handleMutex);
+                    host->host = created;
+                }
+                host->capabilities.store(info.capabilities);
+                host->childPid.store(info.child_pid);
+                host->available.store(true);
+                host->nextRetryMs = 0;
+                LOGI("image plugin [%s]: loaded %s (caps 0x%08x)",
+                    host->id.c_str(), host->modulePath.c_str(),
+                    info.capabilities);
+                return true;
             }
 
             int ScalePresetIndex(const std::string& preset)
@@ -221,38 +491,61 @@ namespace Application
                     static_cast<uint64_t>(dst);
             }
 
-            bool Invoke(ImagePluginClientState* state, IvpInvokeCall& call,
-                IvpInvokeResult& result, std::string& error)
+            // A host dropped by a transport failure cannot work again
+            // (shutdownDone is sticky in the host runtime). Retire it so the
+            // next operation respawns a fresh sandbox instead of returning
+            // transport errors until the app restarts.
+            bool InvokeHost(ImagePluginClientState* clientState,
+                const std::shared_ptr<PluginHostState>& hostState,
+                IvpInvokeCall& call, IvpInvokeResult& result,
+                std::string& error)
             {
-                if (state == nullptr || state->host == nullptr)
+                if (clientState == nullptr || hostState == nullptr)
                 {
                     error = "image plugin is not available";
                     return false;
                 }
-                std::lock_guard<std::mutex> lock(state->invokeMutex);
-                IvpStatus status = ivp_host_invoke(state->host, &call, &result);
+
+                std::unique_lock<std::mutex> invokeLock(hostState->invokeMutex);
+                if (hostState->retiring.load())
+                {
+                    error = "image plugin is restarting";
+                    return false;
+                }
+
+                IvpStatus status = IVP_STATUS_IO_ERROR;
+                {
+                    std::shared_lock<std::shared_mutex> handleLock(
+                        hostState->handleMutex);
+                    if (hostState->host == nullptr)
+                    {
+                        error = ReadHostError(*hostState);
+                        if (error.empty())
+                            error = "image plugin is not available";
+                        return false;
+                    }
+                    status = ivp_host_invoke(hostState->host, &call, &result);
+                }
+
                 if (status != IVP_STATUS_OK)
                 {
-                    // A timeout kills the sandbox and a broken pipe means the
-                    // child died; either way this IvpHost can never work again
-                    // (shutdownDone is sticky). Drop it so the next Scale /
-                    // Restore respawns a fresh sandbox instead of returning
-                    // "transport error" until the app restarts.
                     if (status == IVP_STATUS_TIMEOUT ||
                         status == IVP_STATUS_IO_ERROR ||
                         status == IVP_STATUS_PROTOCOL_ERROR)
                     {
-                        ivp_host_destroy(state->host);
-                        state->host = nullptr;
-                        state->available = false;
-                        state->initialized = false;
-                        state->error = status == IVP_STATUS_TIMEOUT
-                            ? "image plugin timed out"
+                        const bool timedOut = status == IVP_STATUS_TIMEOUT;
+                        error = timedOut ? "image plugin timed out"
                             : "image plugin sandbox exited";
+                        invokeLock.unlock();
+                        SetHostError(hostState, error);
+                        RetireHost(hostState, true);
+                        SetClientError(clientState, error);
+                        PublishHost(clientState, hostState);
+                        return false;
                     }
-                    error = state->error.empty()
-                        ? std::string("plugin transport error")
-                        : state->error;
+                    error = "plugin transport error (" +
+                        std::to_string(static_cast<int>(status)) + ")";
+                    SetClientError(clientState, error);
                     return false;
                 }
                 if (result.plugin_status != IVP_STATUS_OK)
@@ -260,17 +553,20 @@ namespace Application
                     error = result.error_text[0] != '\0'
                         ? std::string(result.error_text)
                         : std::string("plugin operation failed");
+                    SetClientError(clientState, error);
                     return false;
                 }
+                ClearClientError(clientState);
                 return true;
             }
 
             // Shared tail of every op: build the call from the already-filled
-            // buffers and hand it to the sandbox. Keeps the four newer ops from
-            // repeating the same plumbing.
-            bool InvokeOp(ImagePluginClientState* state, uint32_t opcode,
-                uint32_t configKind, const void* config, size_t configSize,
-                IvpHostBuffer* buffers, uint32_t timeoutMs, std::string& error)
+            // buffers and hand it to the selected sandbox.
+            bool InvokeOp(ImagePluginClientState* clientState,
+                const std::shared_ptr<PluginHostState>& hostState,
+                uint32_t opcode, uint32_t configKind, const void* config,
+                size_t configSize, IvpHostBuffer* buffers, uint32_t timeoutMs,
+                std::string& error)
             {
                 IvpInvokeCall call{};
                 call.struct_size = sizeof(call);
@@ -284,170 +580,486 @@ namespace Application
 
                 IvpInvokeResult result{};
                 result.struct_size = sizeof(result);
-                return Invoke(state, call, result, error);
+                return InvokeHost(clientState, hostState, call, result, error);
             }
+
+            std::vector<std::shared_ptr<PluginHostState>> SnapshotHosts(
+                ImagePluginClientState* state)
+            {
+                if (state == nullptr)
+                    return std::vector<std::shared_ptr<PluginHostState>>();
+                std::lock_guard<std::mutex> lock(state->hostsMutex);
+                return state->hosts;
+            }
+
+            std::vector<std::shared_ptr<PluginHostState>> BuildManifestHosts(
+                const std::string& manifestPath, const std::string& exeDir)
+            {
+                std::vector<std::shared_ptr<PluginHostState>> hosts;
+                std::string defaultSandbox =
+                    JoinPath(exeDir, kSandboxFileName);
+                const std::string sandboxOverride =
+                    EnvOrEmpty("IMAGEVIEWER_PLUGIN_SANDBOX");
+                if (!sandboxOverride.empty())
+                {
+                    defaultSandbox =
+                        ResolveAgainstExe(sandboxOverride, exeDir);
+                }
+
+                std::vector<PluginManifestEntry> entries;
+                std::vector<PluginManifestIssue> issues;
+                std::string parseError;
+                if (!ParsePluginManifest(manifestPath, exeDir, entries,
+                        issues, parseError))
+                {
+                    hosts.push_back(MakeHostState("plugins.conf", manifestPath,
+                        defaultSandbox, std::numeric_limits<int32_t>::min(),
+                        std::map<uint32_t, int32_t>(),
+                        parseError.empty() ? "failed to read plugin manifest"
+                            : parseError));
+                    LOGE("image plugin manifest: %s", parseError.c_str());
+                    return hosts;
+                }
+
+                for (const PluginManifestEntry& entry : entries)
+                {
+                    std::string sandbox = entry.sandboxPath.empty()
+                        ? defaultSandbox : entry.sandboxPath;
+                    if (!sandboxOverride.empty())
+                        sandbox = defaultSandbox;
+                    std::string configError = entry.error;
+                    if (configError == "missing path=")
+                    {
+                        configError = "plugin '" + entry.id +
+                            "' is missing path= in " + manifestPath;
+                    }
+                    hosts.push_back(MakeHostState(entry.id,
+                        entry.modulePath, sandbox, entry.priority,
+                        entry.opPriority, configError));
+                }
+
+                const std::string pluginOverride =
+                    EnvOrEmpty("IMAGEVIEWER_PLUGIN_DLL");
+                if (!pluginOverride.empty())
+                {
+                    const std::string resolvedPlugin =
+                        ResolveAgainstExe(pluginOverride, exeDir);
+                    std::shared_ptr<PluginHostState> imagegl;
+                    for (const std::shared_ptr<PluginHostState>& host : hosts)
+                    {
+                        if (host->id == "imagegl")
+                        {
+                            imagegl = host;
+                            break;
+                        }
+                    }
+                    if (imagegl != nullptr)
+                    {
+                        imagegl->modulePath = resolvedPlugin;
+                        if (!imagegl->configured &&
+                            imagegl->configError.find("missing path=") !=
+                            std::string::npos)
+                        {
+                            imagegl->configError.clear();
+                            imagegl->configured = true;
+                            SetHostError(imagegl, std::string());
+                        }
+                    }
+                    else
+                    {
+                        hosts.push_back(MakeHostState("imagegl",
+                            resolvedPlugin, defaultSandbox, 0,
+                            std::map<uint32_t, int32_t>(), std::string()));
+                    }
+                }
+
+                if (entries.empty() && issues.empty())
+                {
+                    hosts.push_back(MakeHostState("plugins.conf", manifestPath,
+                        defaultSandbox, std::numeric_limits<int32_t>::min(),
+                        std::map<uint32_t, int32_t>(),
+                        "plugin manifest has no plugins: " + manifestPath));
+                }
+                else if (!issues.empty())
+                {
+                    std::string combined;
+                    for (const PluginManifestIssue& issue : issues)
+                    {
+                        AppendReason(combined, (issue.id.empty() ? std::string()
+                            : issue.id + ": ") + issue.message);
+                        LOGE("image plugin manifest [%s]: %s",
+                            issue.id.c_str(), issue.message.c_str());
+                    }
+                    hosts.push_back(MakeHostState("plugins.conf", manifestPath,
+                        defaultSandbox, std::numeric_limits<int32_t>::min(),
+                        std::map<uint32_t, int32_t>(), combined));
+                }
+                return hosts;
+            }
+
+            void AppendPluginCandidates(const std::string& exeDir,
+                std::vector<std::string>& candidates)
+            {
+                candidates.push_back(
+                    JoinPath(JoinPath(exeDir, "plugins/imagegl"), kPluginFileName));
+                candidates.push_back(
+                    JoinPath(JoinPath(exeDir, "plugins"), kPluginFileName));
+                candidates.push_back(JoinPath(exeDir, kPluginFileName));
+
+                // <exe>/<bundle-dir>/plugins/imagegl/imagegl_plugin.dll
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it(exeDir, ec), end;
+                    !ec && it != end; it.increment(ec))
+                {
+                    std::error_code typeError;
+                    if (!it->is_directory(typeError) || typeError)
+                        continue;
+                    candidates.push_back(JoinPath(
+                        JoinPath(it->path().string(), "plugins/imagegl"),
+                        kPluginFileName));
+                }
+            }
+
+            std::string JoinForLog(const std::vector<std::string>& paths)
+            {
+                if (paths.empty())
+                    return "(none)";
+                std::string joined;
+                for (const std::string& path : paths)
+                {
+                    if (!joined.empty())
+                        joined += ", ";
+                    joined += path;
+                }
+                return joined;
+            }
+
+            std::vector<std::shared_ptr<PluginHostState>> BuildLegacyHosts(
+                const std::string& exeDir)
+            {
+                std::vector<std::shared_ptr<PluginHostState>> hosts;
+                std::string sandbox = EnvOrEmpty("IMAGEVIEWER_PLUGIN_SANDBOX");
+                if (sandbox.empty())
+                    sandbox = JoinPath(exeDir, kSandboxFileName);
+                else
+                    sandbox = ResolveAgainstExe(sandbox, exeDir);
+
+                std::string plugin = EnvOrEmpty("IMAGEVIEWER_PLUGIN_DLL");
+                std::vector<std::string> candidates;
+                if (!plugin.empty())
+                {
+                    plugin = ResolveAgainstExe(plugin, exeDir);
+                }
+                else
+                {
+                    const std::string dir = EnvOrEmpty("IMAGEVIEWER_PLUGIN_DIR");
+                    if (!dir.empty())
+                    {
+                        plugin = JoinPath(dir, kPluginFileName);
+                        candidates.push_back(plugin);
+                    }
+                    else
+                    {
+                        AppendPluginCandidates(exeDir, candidates);
+                        for (const std::string& candidate : candidates)
+                        {
+                            if (FileExists(candidate))
+                            {
+                                plugin = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (plugin.empty())
+                {
+                    const std::string searched = JoinForLog(candidates);
+                    LOGE("image plugin: %s not found (searched: %s)",
+                        kPluginFileName, searched.c_str());
+                    hosts.push_back(MakeHostState("imagegl", std::string(),
+                        sandbox, 0, std::map<uint32_t, int32_t>(),
+                        "image plugin not found (searched: " + searched + ")"));
+                    return hosts;
+                }
+
+                hosts.push_back(MakeHostState("imagegl", plugin, sandbox, 0,
+                    std::map<uint32_t, int32_t>(), std::string()));
+                return hosts;
+            }
+
+            std::vector<std::shared_ptr<PluginHostState>> DiscoverHostStates()
+            {
+                const std::string exeDir = ExecutableDir();
+
+                const std::string envManifest =
+                    EnvOrEmpty("IMAGEVIEWER_PLUGIN_MANIFEST");
+                if (!envManifest.empty())
+                {
+                    const std::string manifestPath =
+                        ResolveAgainstExe(envManifest, exeDir);
+                    if (!FileExists(manifestPath))
+                    {
+                        std::string defaultSandbox =
+                            JoinPath(exeDir, kSandboxFileName);
+                        const std::string sandboxOverride =
+                            EnvOrEmpty("IMAGEVIEWER_PLUGIN_SANDBOX");
+                        if (!sandboxOverride.empty())
+                        {
+                            defaultSandbox = ResolveAgainstExe(
+                                sandboxOverride, exeDir);
+                        }
+                        LOGE("image plugin manifest not found: %s",
+                            manifestPath.c_str());
+                        std::vector<std::shared_ptr<PluginHostState>> hosts;
+                        hosts.push_back(MakeHostState("plugins.conf",
+                            manifestPath, defaultSandbox,
+                            std::numeric_limits<int32_t>::min(),
+                            std::map<uint32_t, int32_t>(),
+                            "plugin manifest not found: " + manifestPath));
+                        return hosts;
+                    }
+                    return BuildManifestHosts(manifestPath, exeDir);
+                }
+
+                const std::string defaultPath =
+                    JoinPath(JoinPath(exeDir, "plugins"), "plugins.conf");
+                if (FileExists(defaultPath))
+                    return BuildManifestHosts(defaultPath, exeDir);
+                return BuildLegacyHosts(exeDir);
+            }
+
+            std::shared_ptr<PluginHostState> SelectHostForOp(
+                ImagePluginClientState* state, uint32_t opcode,
+                std::string* failure)
+            {
+                std::vector<std::shared_ptr<PluginHostState>> hosts =
+                    SnapshotHosts(state);
+                std::stable_sort(hosts.begin(), hosts.end(),
+                    [opcode](const std::shared_ptr<PluginHostState>& a,
+                        const std::shared_ptr<PluginHostState>& b)
+                    {
+                        return EffectivePriority(*a, opcode) >
+                            EffectivePriority(*b, opcode);
+                    });
+
+                std::string reasons;
+                for (const std::shared_ptr<PluginHostState>& host : hosts)
+                {
+                    if (!host->configured)
+                    {
+                        const std::string why = ReadHostError(*host);
+                        if (!why.empty())
+                            AppendReason(reasons, host->id + ": " + why);
+                        continue;
+                    }
+                    if (!EnsureHost(host))
+                    {
+                        const std::string why = ReadHostError(*host);
+                        if (!why.empty())
+                            AppendReason(reasons, host->id + ": " + why);
+                        continue;
+                    }
+                    const uint32_t capabilities = host->capabilities.load();
+                    if (opcode != 0 &&
+                        !HasCapability(capabilities, opcode))
+                    {
+                        AppendReason(reasons, host->id +
+                            ": operation " + std::to_string(opcode) +
+                            " is not supported");
+                        continue;
+                    }
+                    PublishHost(state, host);
+                    return host;
+                }
+
+                if (failure != nullptr)
+                {
+                    *failure = reasons.empty()
+                        ? std::string("image plugin is not available")
+                        : reasons;
+                }
+                return std::shared_ptr<PluginHostState>();
+            }
+
         } // namespace
+
+        ImagePluginClient::ImagePluginClient()
+        {
+            state_ = new ImagePluginClientState();
+            state_->owner = this;
+        }
 
         bool ImagePluginClient::Initialize()
         {
-            const bool ok = InitializeImpl();
-            // Publish on both outcomes: a failed load has to stay visible in the
-            // Plugin menu with its reason, not just disappear.
-            PublishInfo();
-            return ok;
+            if (state_ == nullptr)
+                return false;
+            std::lock_guard<std::mutex> initLock(state_->initMutex);
+            if (!state_->discovered)
+            {
+                std::vector<std::shared_ptr<PluginHostState>> discovered =
+                    DiscoverHostStates();
+                {
+                    std::lock_guard<std::mutex> lock(state_->hostsMutex);
+                    state_->hosts = std::move(discovered);
+                }
+                state_->discovered = true;
+            }
+
+            bool anyAvailable = false;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                if (host->configured && EnsureHost(host))
+                    anyAvailable = true;
+            }
+
+            if (anyAvailable)
+            {
+                ClearClientError(state_);
+            }
+            else
+            {
+                std::string reasons;
+                for (const std::shared_ptr<PluginHostState>& host : hosts)
+                {
+                    const std::string why = ReadHostError(*host);
+                    if (!why.empty())
+                        AppendReason(reasons, host->id + ": " + why);
+                }
+                SetClientError(state_, reasons.empty()
+                    ? "image plugin is not available" : reasons);
+            }
+
+            ImagePluginClientState* clientState = state_;
+            const std::vector<std::shared_ptr<PluginHostState>> snapshot =
+                SnapshotHosts(state_);
+            std::set<std::string> currentIds;
+            for (const std::shared_ptr<PluginHostState>& host : snapshot)
+            {
+                PublishHost(clientState, host);
+                currentIds.insert(host->id);
+            }
+            std::set<std::string> staleIds;
+            {
+                std::lock_guard<std::mutex> lock(clientState->hostsMutex);
+                for (const std::string& id : clientState->publishedIds)
+                {
+                    if (currentIds.find(id) == currentIds.end())
+                        staleIds.insert(id);
+                }
+                clientState->publishedIds = currentIds;
+            }
+            for (const std::string& id : staleIds)
+                GetPluginRegistry().Remove(id);
+
+            return anyAvailable;
         }
 
-        void ImagePluginClient::PublishInfo()
+        void PublishHost(ImagePluginClientState* clientState,
+            const std::shared_ptr<PluginHostState>& host)
         {
+            if (clientState == nullptr || host == nullptr)
+                return;
             PluginInfo info;
-            info.id = "imagegl";
-            info.name = state_ != nullptr ? state_->pluginName : std::string();
-            info.version =
-                state_ != nullptr ? state_->pluginVersion : std::string();
-            info.path = state_ != nullptr ? state_->pluginPath : std::string();
-            info.sandboxPath =
-                state_ != nullptr ? state_->sandboxPath : std::string();
-            info.capabilities = state_ != nullptr ? state_->capabilities : 0;
-            info.abiVersion = state_ != nullptr ? state_->abiVersion : 0;
-            info.protocolVersion =
-                state_ != nullptr ? state_->protocolVersion : 0;
-            info.childPid = state_ != nullptr ? state_->childPid : 0;
-            info.available = state_ != nullptr && state_->available;
-            info.error = state_ != nullptr ? state_->error : std::string();
-            info.reload = [this]() {
-                this->Shutdown();
-                this->Initialize();
+            info.id = host->id;
+            {
+                std::lock_guard<std::mutex> lock(host->infoMutex);
+                info.name = host->pluginName;
+                info.version = host->pluginVersion;
+                info.abiVersion = host->abiVersion;
+                info.protocolVersion = host->protocolVersion;
+                info.error = host->error;
+            }
+            info.path = host->modulePath;
+            info.sandboxPath = host->sandboxPath;
+            info.capabilities = host->capabilities.load();
+            info.childPid = host->childPid.load();
+            info.priority = host->priority;
+            info.available = host->available.load();
+            ImagePluginClient* owner = clientState->owner;
+            const std::string id = host->id;
+            info.reload = [owner, id]() {
+                if (owner != nullptr)
+                    owner->ReloadPlugin(id);
             };
             GetPluginRegistry().Publish(info);
         }
 
-        bool ImagePluginClient::InitializeImpl()
-        {
-            if (state_ == nullptr)
-                state_ = new ImagePluginClientState();
-            if (state_->initialized)
-                return state_->available;
-            state_->initialized = true;
-
-            const std::string exeDir = ExecutableDir();
-            std::string sandbox = EnvOrEmpty("IMAGEVIEWER_PLUGIN_SANDBOX");
-            if (sandbox.empty())
-                sandbox = JoinPath(exeDir, kSandboxFileName);
-
-            std::string plugin = EnvOrEmpty("IMAGEVIEWER_PLUGIN_DLL");
-            std::vector<std::string> candidates;
-            if (plugin.empty())
-            {
-                const std::string dir = EnvOrEmpty("IMAGEVIEWER_PLUGIN_DIR");
-                if (!dir.empty())
-                {
-                    plugin = JoinPath(dir, kPluginFileName);
-                    candidates.push_back(plugin);
-                }
-            }
-            if (plugin.empty())
-            {
-                AppendPluginCandidates(exeDir, candidates);
-                for (const std::string& candidate : candidates)
-                {
-                    if (FileExists(candidate))
-                    {
-                        plugin = candidate;
-                        break;
-                    }
-                }
-            }
-
-            if (plugin.empty() || !FileExists(plugin))
-            {
-                state_->error = "image plugin not found";
-                LOGE("image plugin: %s not found (searched: %s)", kPluginFileName,
-                    JoinForLog(candidates).c_str());
-                return false;
-            }
-            if (!FileExists(sandbox))
-            {
-                state_->error = "ivplugin-host not found";
-                LOGE("image plugin: sandbox %s not found", sandbox.c_str());
-                return false;
-            }
-
-            IvpHostOptions options{};
-            options.struct_size = sizeof(options);
-            options.helper_executable = sandbox.c_str();
-            options.plugin_path = plugin.c_str();
-            options.connect_timeout_ms = 5000;
-            options.invoke_timeout_ms = 120000;
-            options.max_payload_bytes = 0;
-            options.flags = 0;
-
-            IvpHost* host = nullptr;
-            IvpStatus status = ivp_host_create(&options, &host);
-            if (status != IVP_STATUS_OK || host == nullptr)
-            {
-                state_->error = "failed to start image plugin sandbox";
-                LOGE("image plugin: sandbox failed to start (%d) for %s",
-                    static_cast<int>(status), plugin.c_str());
-                return false;
-            }
-
-            IvpHostInfo info{};
-            info.struct_size = sizeof(info);
-            if (ivp_host_info(host, &info) != IVP_STATUS_OK)
-            {
-                ivp_host_destroy(host);
-                state_->error = "failed to query image plugin";
-                LOGE("image plugin: no info block from %s", plugin.c_str());
-                return false;
-            }
-
-            state_->host = host;
-            state_->capabilities = info.capabilities;
-            state_->available = true;
-            state_->error.clear();
-            state_->pluginPath = plugin;
-            state_->sandboxPath = sandbox;
-            state_->pluginName = info.plugin_name;
-            state_->pluginVersion = info.plugin_version;
-            state_->protocolVersion = info.protocol_version;
-            state_->abiVersion = info.plugin_abi_version;
-            state_->childPid = info.child_pid;
-            LOGI("image plugin: loaded %s (caps 0x%08x)", plugin.c_str(),
-                info.capabilities);
-            return true;
-        }
-
         bool ImagePluginClient::Available() const
         {
-            return state_ != nullptr && state_->available;
+            if (state_ == nullptr)
+                return false;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                if (host->available.load())
+                    return true;
+            }
+            return false;
         }
 
         bool ImagePluginClient::HasOp(uint32_t opcode) const
         {
-            if (!Available() || opcode == 0 || opcode > 31)
+            if (state_ == nullptr || opcode == 0 || opcode > 31)
                 return false;
-            return (state_->capabilities & (1u << (opcode - 1))) != 0;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                if (host->available.load() &&
+                    HasCapability(host->capabilities.load(), opcode))
+                    return true;
+            }
+            return false;
         }
 
         uint32_t ImagePluginClient::Capabilities() const
         {
-            return state_ != nullptr ? state_->capabilities : 0;
+            if (state_ == nullptr)
+                return 0;
+            uint32_t combined = 0;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                if (host->available.load())
+                    combined |= host->capabilities.load();
+            }
+            return combined;
         }
 
         const std::string& ImagePluginClient::LastError() const
         {
-            static const std::string kEmpty;
-            return state_ != nullptr ? state_->error : kEmpty;
+            static thread_local std::string snapshot;
+            snapshot.clear();
+            if (state_ != nullptr)
+            {
+                std::lock_guard<std::mutex> lock(state_->errorMutex);
+                snapshot = state_->error;
+            }
+            return snapshot;
         }
 
         bool ImagePluginClient::Scale(const unsigned char* rgba, int width,
             int height, unsigned char* out, int dstWidth, int dstHeight,
             const ScaleParams& params, std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_SCALE))
+            std::shared_ptr<PluginHostState> hostState;
+            if (!Initialize())
             {
                 error = LastError().empty() ? "scale plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            hostState = SelectHostForOp(state_, IVP_OP_SCALE, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "scale plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -474,17 +1086,26 @@ namespace Application
                 return false;
             }
 
-            return InvokeOp(state_, IVP_OP_SCALE, IVP_CONFIG_SCALE, &config,
-                sizeof(config), buffers, 0, error);
+            return InvokeOp(state_, hostState, IVP_OP_SCALE, IVP_CONFIG_SCALE,
+                &config, sizeof(config), buffers, 0, error);
         }
 
         bool ImagePluginClient::Restore(const unsigned char* rgba, int width,
             int height, unsigned char* out, int mode, std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_RESTORE))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "restore plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_RESTORE, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "restore plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -509,18 +1130,27 @@ namespace Application
                 return false;
             }
 
-            return InvokeOp(state_, IVP_OP_RESTORE, IVP_CONFIG_RESTORE, &config,
-                sizeof(config), buffers, 0, error);
+            return InvokeOp(state_, hostState, IVP_OP_RESTORE,
+                IVP_CONFIG_RESTORE, &config, sizeof(config), buffers, 0, error);
         }
 
         bool ImagePluginClient::Denoise(const unsigned char* rgba, int width,
             int height, unsigned char* out, const DenoiseParams& params,
             std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_DENOISE))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "denoise plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_DENOISE, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "denoise plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -544,18 +1174,28 @@ namespace Application
                 error = "invalid dimensions";
                 return false;
             }
-            return InvokeOp(state_, IVP_OP_DENOISE, IVP_CONFIG_DENOISE, &config,
-                sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_DENOISE,
+                IVP_CONFIG_DENOISE, &config, sizeof(config), buffers, 10000,
+                error);
         }
 
         bool ImagePluginClient::Deblur(const unsigned char* rgba, int width,
             int height, unsigned char* out, const DeblurParams& params,
             std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_DEBLUR))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "deblur plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_DEBLUR, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "deblur plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -581,18 +1221,29 @@ namespace Application
             }
             // Anime4K deblur is a multi-pass shader chain, so it gets the same
             // budget as denoise rather than the 120s host default.
-            return InvokeOp(state_, IVP_OP_DEBLUR, IVP_CONFIG_DEBLUR, &config,
-                sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_DEBLUR,
+                IVP_CONFIG_DEBLUR, &config, sizeof(config), buffers, 10000,
+                error);
         }
 
         bool ImagePluginClient::Postprocess(const unsigned char* rgba, int width,
             int height, unsigned char* out, const PostprocessParams& params,
             std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_POSTPROCESS))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "postprocess plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_POSTPROCESS, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "postprocess plugin unavailable"
+                    : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -625,18 +1276,28 @@ namespace Application
                 error = "invalid dimensions";
                 return false;
             }
-            return InvokeOp(state_, IVP_OP_POSTPROCESS, IVP_CONFIG_POSTPROCESS,
-                &config, sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_POSTPROCESS,
+                IVP_CONFIG_POSTPROCESS, &config, sizeof(config), buffers,
+                10000, error);
         }
 
         bool ImagePluginClient::Watermark(const unsigned char* rgba, int width,
             int height, unsigned char* out, const WatermarkParams& params,
             std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_WATERMARK))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "watermark plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_WATERMARK, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "watermark plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || out == nullptr)
@@ -677,18 +1338,28 @@ namespace Application
                 error = "invalid dimensions";
                 return false;
             }
-            return InvokeOp(state_, IVP_OP_WATERMARK, IVP_CONFIG_WATERMARK,
-                &config, sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_WATERMARK,
+                IVP_CONFIG_WATERMARK, &config, sizeof(config), buffers, 10000,
+                error);
         }
 
         bool ImagePluginClient::Sdr2Hdr(const unsigned char* rgba, int width,
             int height, unsigned char* rgb10, size_t rgb10Bytes,
             const Sdr2HdrParams& params, std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_SDR2HDR))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "sdr2hdr plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_SDR2HDR, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "sdr2hdr plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (rgba == nullptr || rgb10 == nullptr)
@@ -735,18 +1406,28 @@ namespace Application
                 error = "invalid dimensions";
                 return false;
             }
-            return InvokeOp(state_, IVP_OP_SDR2HDR, IVP_CONFIG_SDR2HDR, &config,
-                sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_SDR2HDR,
+                IVP_CONFIG_SDR2HDR, &config, sizeof(config), buffers, 10000,
+                error);
         }
 
         bool ImagePluginClient::Hdr2Sdr(const void* src, size_t srcBytes,
             int width, int height, const Hdr2SdrParams& params,
             unsigned char* dst, size_t dstBytes, std::string& error)
         {
-            if (!Initialize() || !HasOp(IVP_OP_HDR2SDR))
+            if (!Initialize())
             {
                 error = LastError().empty() ? "hdr2sdr plugin unavailable"
                     : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_HDR2SDR, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "hdr2sdr plugin unavailable" : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (src == nullptr || dst == nullptr)
@@ -819,8 +1500,9 @@ namespace Application
                 error = "invalid dimensions";
                 return false;
             }
-            return InvokeOp(state_, IVP_OP_HDR2SDR, IVP_CONFIG_HDR2SDR, &config,
-                sizeof(config), buffers, 10000, error);
+            return InvokeOp(state_, hostState, IVP_OP_HDR2SDR,
+                IVP_CONFIG_HDR2SDR, &config, sizeof(config), buffers, 10000,
+                error);
         }
 
         bool ImagePluginClient::FormatConvert(const unsigned char* src,
@@ -828,10 +1510,20 @@ namespace Application
             unsigned char* dst, size_t dstBytes, uint32_t dstFormat,
             std::string& error, uint32_t timeoutMs)
         {
-            if (!Initialize() || !HasOp(IVP_OP_FORMAT_CONVERT))
+            if (!Initialize())
             {
                 error = LastError().empty()
                     ? "format convert plugin unavailable" : LastError();
+                return false;
+            }
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_FORMAT_CONVERT, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? "format convert plugin unavailable"
+                    : reason;
+                SetClientError(state_, error);
                 return false;
             }
             if (src == nullptr || dst == nullptr)
@@ -876,23 +1568,24 @@ namespace Application
 
             IvpInvokeResult result{};
             result.struct_size = sizeof(result);
-            if (!Invoke(state_, call, result, error))
+            if (!InvokeHost(state_, hostState, call, result, error))
             {
                 // The plugin rejected this pair: it will keep rejecting it
-                // until the sandbox respawns, so remember it. When the failure
-                // was transport-level Invoke already dropped the host and
-                // state_->host == nullptr, and no cache is written.
-                if (state_ != nullptr && state_->host != nullptr)
+                // until the sandbox respawns, so remember it. A transport
+                // failure retired the host and cleared `available`, in which
+                // case no cache is written.
+                if (hostState->available.load())
                 {
-                    std::lock_guard<std::mutex> lock(state_->supportMutex);
-                    state_->convertPairs[FormatPairKey(srcFormat, dstFormat)] = -1;
+                    std::lock_guard<std::mutex> lock(hostState->supportMutex);
+                    hostState->convertPairs[
+                        FormatPairKey(srcFormat, dstFormat)] = -1;
                 }
                 return false;
             }
-            if (state_ != nullptr)
             {
-                std::lock_guard<std::mutex> lock(state_->supportMutex);
-                state_->convertPairs[FormatPairKey(srcFormat, dstFormat)] = 1;
+                std::lock_guard<std::mutex> lock(hostState->supportMutex);
+                hostState->convertPairs[
+                    FormatPairKey(srcFormat, dstFormat)] = 1;
             }
             return true;
         }
@@ -906,20 +1599,29 @@ namespace Application
                     *reason = "format pair has no conversion shader";
                 return false;
             }
-            if (!Initialize() || !HasOp(IVP_OP_FORMAT_CONVERT))
+            if (!Initialize())
             {
                 if (reason != nullptr)
                     *reason = LastError().empty()
                         ? "format convert plugin unavailable" : LastError();
                 return false;
             }
-            if (state_ != nullptr)
+            std::string selectError;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, IVP_OP_FORMAT_CONVERT, &selectError);
+            if (hostState == nullptr)
             {
-                std::lock_guard<std::mutex> lock(state_->supportMutex);
-                std::map<uint64_t, int8_t>::const_iterator it =
-                    state_->convertPairs.find(
+                if (reason != nullptr)
+                    *reason = selectError.empty()
+                        ? "format convert plugin unavailable" : selectError;
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(hostState->supportMutex);
+                const std::map<uint64_t, int8_t>::const_iterator it =
+                    hostState->convertPairs.find(
                         FormatPairKey(srcFormat, dstFormat));
-                if (it != state_->convertPairs.end() && it->second < 0)
+                if (it != hostState->convertPairs.end() && it->second < 0)
                 {
                     if (reason != nullptr)
                         *reason = "format pair failed earlier in this session";
@@ -934,39 +1636,152 @@ namespace Application
 
         unsigned char* ImagePluginClient::AllocateArena(size_t bytes)
         {
-            if (!Initialize() || state_->host == nullptr || bytes == 0)
+            return AllocateArenaFor(0, bytes);
+        }
+
+        unsigned char* ImagePluginClient::AllocateArenaFor(uint32_t opcode,
+            size_t bytes)
+        {
+            if (state_ == nullptr || bytes == 0 || !Initialize())
+                return nullptr;
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForOp(state_, opcode, &reason);
+            if (hostState == nullptr)
+            {
+                if (!reason.empty())
+                    SetClientError(state_, reason);
+                return nullptr;
+            }
+            std::shared_lock<std::shared_mutex> handleLock(hostState->handleMutex);
+            if (hostState->host == nullptr)
                 return nullptr;
             return static_cast<unsigned char*>(
-                ivp_host_arena_alloc(state_->host, bytes));
+                ivp_host_arena_alloc(hostState->host, bytes));
         }
 
         void ImagePluginClient::ReleaseArena(unsigned char* ptr)
         {
-            if (state_ == nullptr || state_->host == nullptr || ptr == nullptr)
+            if (state_ == nullptr || ptr == nullptr)
                 return;
-            ivp_host_arena_free(state_->host, ptr);
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                std::shared_lock<std::shared_mutex> handleLock(host->handleMutex);
+                if (host->host != nullptr)
+                    ivp_host_arena_free(host->host, ptr);
+            }
+        }
+
+        bool ImagePluginClient::ReloadPlugin(const std::string& id)
+        {
+            if (state_ == nullptr)
+                return false;
+            if (id.empty() || id == "plugins.conf")
+            {
+                Shutdown();
+                return Initialize();
+            }
+
+            Initialize();
+            std::lock_guard<std::mutex> initLock(state_->initMutex);
+            const std::vector<std::shared_ptr<PluginHostState>> fresh =
+                DiscoverHostStates();
+            std::shared_ptr<PluginHostState> replacement;
+            for (const std::shared_ptr<PluginHostState>& candidate : fresh)
+            {
+                if (candidate->id == id)
+                {
+                    replacement = candidate;
+                    break;
+                }
+            }
+
+            std::shared_ptr<PluginHostState> old;
+            bool foundExisting = false;
+            {
+                std::lock_guard<std::mutex> lock(state_->hostsMutex);
+                for (size_t i = 0; i < state_->hosts.size(); ++i)
+                {
+                    if (state_->hosts[i]->id != id)
+                        continue;
+                    foundExisting = true;
+                    old = state_->hosts[i];
+                    if (replacement != nullptr)
+                    {
+                        state_->hosts[i] = replacement;
+                    }
+                    else
+                    {
+                        state_->hosts[i] = MakeHostState(id, old->modulePath,
+                            old->sandboxPath, old->priority, old->opPriority,
+                            "plugin '" + id +
+                            "' is no longer listed in the plugin manifest");
+                        replacement = state_->hosts[i];
+                    }
+                    break;
+                }
+            }
+            if (!foundExisting)
+                return Available();
+
+            RetireHost(old, false);
+            if (replacement->configured)
+                EnsureHost(replacement);
+            PublishHost(state_, replacement);
+
+            std::set<std::string> currentIds;
+            const std::vector<std::shared_ptr<PluginHostState>> snapshot =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : snapshot)
+            {
+                currentIds.insert(host->id);
+                if (host != replacement && host != old)
+                    PublishHost(state_, host);
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_->hostsMutex);
+                state_->publishedIds.insert(currentIds.begin(),
+                    currentIds.end());
+            }
+
+            if (replacement->available.load())
+            {
+                ClearClientError(state_);
+                return true;
+            }
+            const std::string why = ReadHostError(*replacement);
+            SetClientError(state_, why.empty()
+                ? "plugin '" + id + "' is unavailable" : why);
+            return false;
         }
 
         void ImagePluginClient::CancelCurrent()
         {
-            if (state_ != nullptr && state_->host != nullptr)
-                ivp_host_cancel_current(state_->host);
+            if (state_ == nullptr)
+                return;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+                CancelHost(host);
         }
 
         void ImagePluginClient::Shutdown()
         {
             if (state_ == nullptr)
                 return;
-            if (state_->host != nullptr)
+            std::lock_guard<std::mutex> initLock(state_->initMutex);
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+                RetireHost(host, false);
             {
-                ivp_host_shutdown(state_->host);
-                ivp_host_destroy(state_->host);
-                state_->host = nullptr;
+                std::lock_guard<std::mutex> lock(state_->hostsMutex);
+                state_->discovered = false;
             }
-            state_->available = false;
-            state_->capabilities = 0;
-            state_->initialized = false;
-            PublishInfo();
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+                PublishHost(state_, host);
         }
 
         void PluginRegistry::Publish(const PluginInfo& info)
@@ -983,6 +1798,14 @@ namespace Application
                 }
             }
             entries_.push_back(info);
+        }
+
+        void PluginRegistry::Remove(const std::string& id)
+        {
+            std::lock_guard<std::mutex> lock(RegistryMutex());
+            entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                [&id](const PluginInfo& entry) { return entry.id == id; }),
+                entries_.end());
         }
 
         std::vector<PluginInfo> PluginRegistry::Snapshot() const

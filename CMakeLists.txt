@@ -64,7 +64,8 @@ endif()
 # IVPLUGIN_USE_EXTERNAL_LOG is defined, otherwise to stderr.
 add_library(imageplugin_runtime STATIC
     src/imageplugin_client.cpp
-    src/imageplugin_host.cpp)
+    src/imageplugin_host.cpp
+    src/plugin_manifest.cpp)
 add_library(ivplugin::client ALIAS imageplugin_runtime)
 target_link_libraries(imageplugin_runtime PUBLIC ImagePluginSdk)
 # BUILD_INTERFACE keeps the path out of any future install(EXPORT).
@@ -80,4 +81,10 @@ if(IVPLUGIN_TOP_LEVEL AND IVPLUGIN_BUILD_TESTS)
     add_executable(ivplugin-client-smoke tests/client_smoke.cpp)
     target_link_libraries(ivplugin-client-smoke PRIVATE imageplugin_runtime)
     add_test(NAME ivplugin-client-smoke COMMAND ivplugin-client-smoke)
+
+    add_executable(ivplugin-client-manifest-test tests/plugin_manifest_test.cpp)
+    target_link_libraries(ivplugin-client-manifest-test
+        PRIVATE imageplugin_runtime)
+    add_test(NAME ivplugin-client-manifest-test
+        COMMAND ivplugin-client-manifest-test)
 endif()
