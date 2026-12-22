@@ -16,7 +16,7 @@ cmake_minimum_required(VERSION 3.16)
 #   cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 #   cmake --build build --config Release
 
-project(ivplugin-client VERSION 1.0.0 LANGUAGES C CXX)
+project(ivplugin-client VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -87,4 +87,10 @@ if(IVPLUGIN_TOP_LEVEL AND IVPLUGIN_BUILD_TESTS)
         PRIVATE imageplugin_runtime)
     add_test(NAME ivplugin-client-manifest-test
         COMMAND ivplugin-client-manifest-test)
+
+    # Defensive parser for the IVP_OP_QUERY_PERF blob. Header-only, so it needs
+    # no sandbox and no plugin on disk.
+    add_executable(ivplugin-client-perf-test tests/perf_snapshot_test.cpp)
+    target_link_libraries(ivplugin-client-perf-test PRIVATE imageplugin_runtime)
+    add_test(NAME ivplugin-client-perf-test COMMAND ivplugin-client-perf-test)
 endif()

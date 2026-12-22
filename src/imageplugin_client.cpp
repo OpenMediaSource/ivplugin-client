@@ -59,6 +59,12 @@ namespace Application
             std::atomic<uint32_t> childPid{ 0 };
             std::atomic<bool> retiring{ false };
 
+            // Last performance snapshot that parsed, and the moment it did.
+            // Guarded separately from invokeMutex so a panel never waits on a
+            // sandbox round trip to read what it already has.
+            std::mutex perfMutex;
+            PluginPerfSnapshot perfSnapshot;
+
             // Protected by lifecycleMutex. `host` and process creation belong
             // to the same lifecycle, while invokeMutex serializes calls on it.
             std::mutex lifecycleMutex;
@@ -566,7 +572,7 @@ namespace Application
                 const std::shared_ptr<PluginHostState>& hostState,
                 uint32_t opcode, uint32_t configKind, const void* config,
                 size_t configSize, IvpHostBuffer* buffers, uint32_t timeoutMs,
-                std::string& error)
+                std::string& error, uint32_t bufferCount = 2)
             {
                 IvpInvokeCall call{};
                 call.struct_size = sizeof(call);
@@ -574,7 +580,7 @@ namespace Application
                 call.config_kind = configKind;
                 call.config_size = configSize;
                 call.config = config;
-                call.buffer_count = 2;
+                call.buffer_count = bufferCount;
                 call.buffers = buffers;
                 call.timeout_ms = timeoutMs;
 
@@ -882,6 +888,64 @@ namespace Application
                 return std::shared_ptr<PluginHostState>();
             }
 
+            // Query-class selection: the plugin that answers must advertise
+            // IVP_CAP_QUERY_PERF, so a round trip that can only fail is skipped.
+            std::shared_ptr<PluginHostState> SelectHostForPerf(
+                ImagePluginClientState* state, const std::string& pluginId,
+                std::string* failure)
+            {
+                std::vector<std::shared_ptr<PluginHostState>> hosts =
+                    SnapshotHosts(state);
+                std::stable_sort(hosts.begin(), hosts.end(),
+                    [](const std::shared_ptr<PluginHostState>& a,
+                        const std::shared_ptr<PluginHostState>& b)
+                    {
+                        return EffectivePriority(*a, IVP_OP_QUERY_PERF) >
+                            EffectivePriority(*b, IVP_OP_QUERY_PERF);
+                    });
+
+                std::string reasons;
+                for (const std::shared_ptr<PluginHostState>& host : hosts)
+                {
+                    if (!pluginId.empty() && host->id != pluginId)
+                        continue;
+                    if (!host->configured)
+                    {
+                        const std::string why = ReadHostError(*host);
+                        if (!why.empty())
+                            AppendReason(reasons, host->id + ": " + why);
+                        continue;
+                    }
+                    if (!EnsureHost(host))
+                    {
+                        const std::string why = ReadHostError(*host);
+                        if (!why.empty())
+                            AppendReason(reasons, host->id + ": " + why);
+                        continue;
+                    }
+                    if (!HasCapability(host->capabilities.load(),
+                            IVP_OP_QUERY_PERF))
+                    {
+                        AppendReason(reasons, host->id +
+                            ": does not report performance");
+                        continue;
+                    }
+                    PublishHost(state, host);
+                    return host;
+                }
+
+                if (failure != nullptr)
+                {
+                    if (!reasons.empty())
+                        *failure = reasons;
+                    else if (!pluginId.empty())
+                        *failure = "unknown plugin '" + pluginId + "'";
+                    else
+                        *failure = "no plugin reports performance";
+                }
+                return std::shared_ptr<PluginHostState>();
+            }
+
         } // namespace
 
         ImagePluginClient::ImagePluginClient()
@@ -978,6 +1042,8 @@ namespace Application
             info.childPid = host->childPid.load();
             info.priority = host->priority;
             info.available = host->available.load();
+            info.hasPerfQuery = HasCapability(info.capabilities,
+                IVP_OP_QUERY_PERF);
             ImagePluginClient* owner = clientState->owner;
             const std::string id = host->id;
             info.reload = [owner, id]() {
@@ -1754,6 +1820,117 @@ namespace Application
             const std::string why = ReadHostError(*replacement);
             SetClientError(state_, why.empty()
                 ? "plugin '" + id + "' is unavailable" : why);
+            return false;
+        }
+
+        bool ImagePluginClient::QueryPerf(const PerfQueryOptions& options,
+            PluginPerfSnapshot& out, std::string& error,
+            const std::string& pluginId)
+        {
+            error.clear();
+            if (state_ == nullptr)
+            {
+                error = "image plugin is not available";
+                return false;
+            }
+            if (options.capacityBytes < sizeof(IvpPerfHeader))
+            {
+                error = "performance buffer is too small";
+                return false;
+            }
+
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState =
+                SelectHostForPerf(state_, pluginId, &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty()
+                    ? std::string("no plugin reports performance") : reason;
+                return false;
+            }
+
+            IvpQueryPerfConfig config{};
+            config.struct_size = sizeof(config);
+            const uint32_t sampleFlag = options.includeSamples
+                ? static_cast<uint32_t>(IVP_PERF_QUERY_INCLUDE_SAMPLES) : 0u;
+            const uint32_t resetFlag = options.reset
+                ? static_cast<uint32_t>(IVP_PERF_QUERY_RESET) : 0u;
+            config.flags = sampleFlag | resetFlag;
+            config.opcode_filter = options.opcodeFilter;
+            config.max_samples = options.maxSamples;
+
+            // Opaque byte blob: one output buffer, no pixel layout. The plugin
+            // shrinks desc.size to what it actually wrote.
+            std::vector<unsigned char> storage(options.capacityBytes, 0);
+            IvpHostBuffer buffers[1]{};
+            if (!FillBuffer(buffers[0], IVP_ROLE_OUTPUT, nullptr,
+                    storage.data(), options.capacityBytes, 1, 1,
+                    IVP_FORMAT_BYTES, 0, 1))
+            {
+                error = "failed to describe the performance buffer";
+                return false;
+            }
+
+            if (!InvokeOp(state_, hostState, IVP_OP_QUERY_PERF,
+                    IVP_CONFIG_QUERY_PERF, &config, sizeof(config), buffers, 0,
+                    error, 1))
+            {
+                return false;
+            }
+
+            const size_t written = static_cast<size_t>(buffers[0].desc.size);
+            if (written == 0)
+            {
+                error = "plugin returned an empty performance snapshot";
+                return false;
+            }
+            if (written > storage.size())
+            {
+                error = "plugin reported more performance bytes than the "
+                    "buffer holds";
+                return false;
+            }
+
+            PluginPerfSnapshot snapshot;
+            if (!ParsePluginPerfSnapshot(storage.data(), written, snapshot,
+                    &error))
+            {
+                return false;
+            }
+
+            snapshot.pluginId = hostState->id;
+            {
+                std::lock_guard<std::mutex> lock(hostState->infoMutex);
+                snapshot.pluginName = hostState->pluginName;
+                snapshot.pluginVersion = hostState->pluginVersion;
+            }
+            snapshot.hostRecvMs = NowMs();
+
+            {
+                std::lock_guard<std::mutex> lock(hostState->perfMutex);
+                hostState->perfSnapshot = snapshot;
+            }
+            out = std::move(snapshot);
+            return true;
+        }
+
+        bool ImagePluginClient::CachedPerf(PluginPerfSnapshot& out,
+            const std::string& pluginId) const
+        {
+            if (state_ == nullptr)
+                return false;
+            const std::vector<std::shared_ptr<PluginHostState>> hosts =
+                SnapshotHosts(state_);
+            for (const std::shared_ptr<PluginHostState>& host : hosts)
+            {
+                if (!pluginId.empty() && host->id != pluginId)
+                    continue;
+                std::lock_guard<std::mutex> lock(host->perfMutex);
+                if (!host->perfSnapshot.Valid())
+                    continue;
+                out = host->perfSnapshot;
+                return true;
+            }
             return false;
         }
 

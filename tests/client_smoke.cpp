@@ -35,6 +35,32 @@ int main()
     }
 
     std::printf("smoke: unavailable as expected (%s)\n", error.c_str());
+
+    // A performance query without a plugin must fail cleanly and leave the
+    // caller's snapshot untouched - a panel polls this every second.
+    {
+        Application::Plugins::PerfQueryOptions options;
+        Application::Plugins::PluginPerfSnapshot snapshot;
+        std::string perfError;
+        if (client.QueryPerf(options, snapshot, perfError))
+        {
+            std::fprintf(stderr, "smoke: QueryPerf succeeded without a plugin\n");
+            client.Shutdown();
+            return 1;
+        }
+        if (perfError.empty() || snapshot.Valid())
+        {
+            std::fprintf(stderr,
+                "smoke: QueryPerf failed without a reason or wrote a snapshot\n");
+            client.Shutdown();
+            return 1;
+        }
+        if (!client.HasOp(IVP_OP_QUERY_PERF))
+        {
+            std::printf("smoke: QueryPerf refused as expected (%s)\n",
+                perfError.c_str());
+        }
+    }
     std::printf("smoke: format-convert rule rgba8 -> nv12 = %d\n",
         Application::Plugins::IvpFormatConvertSupported(
             IVP_FORMAT_RGBA8, IVP_FORMAT_NV12) ? 1 : 0);

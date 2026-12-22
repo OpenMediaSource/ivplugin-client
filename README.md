@@ -26,6 +26,7 @@ repository ships no executable.
 include/imageplugin_client.h   ImagePluginClient, PluginRegistry, op parameter
                                structs, arena allocator (ivp_host_arena_*)
 include/plugin_manifest.h       plugins.conf parser (sections, paths, priorities)
+include/plugin_perf.h           IVP_OP_QUERY_PERF blob -> PluginPerfSnapshot parser
 include/plugin_format.h         IVP_FORMAT_* rules for the format-convert op
 include/plugin_wire_ext.h       Compatibility shim: re-exports the SDK's
                                <imageplugin/wire_ext.h>
@@ -132,7 +133,8 @@ if (client.HasOp(IVP_OP_SCALE))      // capabilities reported by the plugin
 ```
 
 Operations: `Scale`, `Restore`, `Denoise`, `Deblur`, `Postprocess`, `Watermark`,
-`Sdr2Hdr`, `Hdr2Sdr`, `FormatConvert`. Each operation selects the highest
+`Sdr2Hdr`, `Hdr2Sdr`, `FormatConvert`. `QueryPerf` is a query-class opcode: it
+reuses the invoke path but is not an image operation. Each operation selects the highest
 priority available host advertising the matching `IVP_CAP_*` bit; a business
 failure does not silently fall back to a lower-priority plugin, while transport
 failures retire only that sandbox. Hosts can run in parallel; calls on one host
@@ -146,6 +148,17 @@ execute `opcode`, so the allocation is owned by the consuming sandbox. Returns
 `nullptr` when the arena is unavailable (Linux, an older sandbox, or
 `IMAGEVIEWER_PLUGIN_ARENA_MB=0`); callers then fall back to ordinary buffers.
 `ReleaseArena` locates the owning host across all live sandboxes.
+
+`QueryPerf` / `CachedPerf` fetch a plugin's own performance snapshot:
+`QueryPerf` sends `IVP_OP_QUERY_PERF` with a `IvpQueryPerfConfig`, parses the
+`imageplugin/perf.h` blob out of a single output buffer and (on success) stores
+it for `CachedPerf`. Timing happens inside the plugin - the client never
+instruments its own call path - so the numbers cover the work itself rather than
+queueing and pipe latency. `PluginInfo::hasPerfQuery` tells a UI whether the
+loaded plugin answers the query at all; `QueryPerf` fails cleanly when no host
+advertises `IVP_CAP_QUERY_PERF`. Pass `PerfQueryOptions::includeSamples` to also
+receive the newest per-call samples and `reset` to zero the plugin counters
+after the snapshot is taken.
 
 `PluginRegistry` publishes one entry per plugin for UI consumption (id, name,
 version, path, priority, capabilities, failure reason, reload callback). It is

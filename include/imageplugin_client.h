@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "imageplugin/configs.h"
+#include "plugin_perf.h"
 
 // Arena helpers implemented by the host runtime (the host.h implementation in
 // this library, not part of the pinned SDK). They hand out regions of the shared
@@ -66,6 +67,10 @@ namespace Application
             uint32_t childPid = 0;
             int32_t priority = 0;
             bool available = false;
+            // The plugin answers IVP_OP_QUERY_PERF (IVP_CAP_QUERY_PERF). When
+            // false the menu must say "does not report performance" instead of
+            // spending a round trip that can only fail.
+            bool hasPerfQuery = false;
             std::string error;
             // Owner-provided reset: drops the sandbox so the next use
             // re-discovers and respawns it. Empty when there is no live
@@ -280,6 +285,22 @@ namespace Application
             // reloads the entire manifest, while other ids never spawn newly
             // added entries until a full reload or restart.
             bool ReloadPlugin(const std::string& id = std::string());
+
+            // Plugin-side performance snapshot (IVP_OP_QUERY_PERF). An
+            // ordinary invoke, so it queues behind whatever the host is busy
+            // with: call it from a poller, never from the UI thread. An empty
+            // `pluginId` picks the highest-priority plugin that advertises the
+            // capability. On success the result is also cached; see
+            // CachedPerf().
+            bool QueryPerf(const PerfQueryOptions& options,
+                PluginPerfSnapshot& out, std::string& error,
+                const std::string& pluginId = std::string());
+
+            // Last snapshot that parsed successfully, without touching the
+            // sandbox. A failed refresh never clears it, so a panel does not
+            // flash empty while the plugin is busy.
+            bool CachedPerf(PluginPerfSnapshot& out,
+                const std::string& pluginId = std::string()) const;
 
             void CancelCurrent();
             void Shutdown();

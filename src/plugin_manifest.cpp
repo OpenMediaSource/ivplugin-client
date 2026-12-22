@@ -74,6 +74,7 @@ namespace Application
             else if (key == "watermark") opcode = IVP_OP_WATERMARK;
             else if (key == "sdr2hdr") opcode = IVP_OP_SDR2HDR;
             else if (key == "hdr2sdr") opcode = IVP_OP_HDR2SDR;
+            else if (key == "query_perf") opcode = IVP_OP_QUERY_PERF;
             else return false;
             return true;
         }
