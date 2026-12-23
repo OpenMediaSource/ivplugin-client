@@ -80,7 +80,8 @@ namespace Application
         }
 
         bool ParsePluginManifest(const std::string& path,
-            const std::string& exeDir,
+            const std::string& pluginBaseDir,
+            const std::string& sandboxBaseDir,
             std::vector<PluginManifestEntry>& entries,
             std::vector<PluginManifestIssue>& issues, std::string& error)
         {
@@ -190,11 +191,11 @@ namespace Application
 
                 if (key == "path")
                 {
-                    current.modulePath = ResolvePath(value, exeDir);
+                    current.modulePath = ResolvePath(value, pluginBaseDir);
                 }
                 else if (key == "sandbox")
                 {
-                    current.sandboxPath = ResolvePath(value, exeDir);
+                    current.sandboxPath = ResolvePath(value, sandboxBaseDir);
                 }
                 else if (key == "priority")
                 {
@@ -255,6 +256,15 @@ namespace Application
 
             flushSection();
             return true;
+        }
+
+        bool ParsePluginManifest(const std::string& path,
+            const std::string& exeDir,
+            std::vector<PluginManifestEntry>& entries,
+            std::vector<PluginManifestIssue>& issues, std::string& error)
+        {
+            return ParsePluginManifest(path, exeDir, exeDir, entries, issues,
+                error);
         }
     }
 }

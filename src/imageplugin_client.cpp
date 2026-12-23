@@ -33,6 +33,11 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#elif defined(__APPLE__)
+#  include <climits>
+#  include <cstdint>
+#  include <mach-o/dyld.h>
+#  include <stdlib.h>
 #else
 #  include <unistd.h>
 #endif
@@ -114,6 +119,9 @@ namespace Application
 #ifdef _WIN32
             const char* kPluginFileName = "imagegl_plugin.dll";
             const char* kSandboxFileName = "ivplugin-host.exe";
+#elif defined(__APPLE__)
+            const char* kPluginFileName = "libimagegl_plugin.dylib";
+            const char* kSandboxFileName = "ivplugin-host";
 #else
             const char* kPluginFileName = "libimagegl_plugin.so";
             const char* kSandboxFileName = "ivplugin-host";
@@ -135,6 +143,20 @@ namespace Application
                 char buffer[MAX_PATH] = {};
                 DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
                 std::string path(buffer, length);
+#elif defined(__APPLE__)
+                uint32_t size = 0;
+                _NSGetExecutablePath(nullptr, &size);
+                std::vector<char> raw(size > 0 ? size : PATH_MAX);
+                std::string path;
+                if (size > 0 && _NSGetExecutablePath(raw.data(), &size) == 0 &&
+                    raw[0] != '\0')
+                {
+                    char resolved[PATH_MAX] = {};
+                    if (realpath(raw.data(), resolved) != nullptr)
+                        path = resolved;
+                    else
+                        path = raw.data();
+                }
 #else
                 char buffer[4096] = {};
                 ssize_t length = readlink("/proc/self/exe", buffer,
@@ -181,6 +203,51 @@ namespace Application
                 if (!path.is_absolute())
                     path = std::filesystem::path(exeDir) / path;
                 return path.lexically_normal().string();
+            }
+
+            struct PluginDiscoveryLayout
+            {
+                std::string exeDir;
+                std::string pluginRoot;
+                bool externalPlugins = false;
+            };
+
+            // A macOS .app keeps the sandbox in Contents/MacOS, but plugins
+            // must live outside the signed bundle. Resolve plugin assets from
+            // the directory containing the .app, while sandbox paths keep
+            // using the executable directory. External plugin assets are
+            // always searched before legacy in-bundle locations.
+            PluginDiscoveryLayout ResolveDiscoveryLayout(
+                const std::string& exeDir)
+            {
+                PluginDiscoveryLayout layout;
+                layout.exeDir = exeDir;
+                layout.pluginRoot = exeDir;
+#ifdef __APPLE__
+                const std::filesystem::path dir(exeDir);
+                if (dir.filename() == "MacOS")
+                {
+                    const std::filesystem::path contents = dir.parent_path();
+                    if (contents.filename() == "Contents")
+                    {
+                        const std::filesystem::path bundle =
+                            contents.parent_path();
+                        if (bundle.extension() == ".app")
+                        {
+                            const std::filesystem::path parent =
+                                bundle.parent_path();
+                            if (!parent.empty())
+                            {
+                                layout.pluginRoot =
+                                    parent.lexically_normal().string();
+                                layout.externalPlugins =
+                                    layout.pluginRoot != exeDir;
+                            }
+                        }
+                    }
+                }
+#endif
+                return layout;
             }
 
             int64_t NowMs()
@@ -599,7 +666,9 @@ namespace Application
             }
 
             std::vector<std::shared_ptr<PluginHostState>> BuildManifestHosts(
-                const std::string& manifestPath, const std::string& exeDir)
+                const std::string& manifestPath,
+                const std::string& pluginBaseDir,
+                const std::string& exeDir)
             {
                 std::vector<std::shared_ptr<PluginHostState>> hosts;
                 std::string defaultSandbox =
@@ -615,8 +684,8 @@ namespace Application
                 std::vector<PluginManifestEntry> entries;
                 std::vector<PluginManifestIssue> issues;
                 std::string parseError;
-                if (!ParsePluginManifest(manifestPath, exeDir, entries,
-                        issues, parseError))
+                if (!ParsePluginManifest(manifestPath, pluginBaseDir, exeDir,
+                        entries, issues, parseError))
                 {
                     hosts.push_back(MakeHostState("plugins.conf", manifestPath,
                         defaultSandbox, std::numeric_limits<int32_t>::min(),
@@ -703,18 +772,21 @@ namespace Application
                 return hosts;
             }
 
-            void AppendPluginCandidates(const std::string& exeDir,
-                std::vector<std::string>& candidates)
+            void AppendPluginCandidates(const std::string& root,
+                bool includeNested, std::vector<std::string>& candidates)
             {
                 candidates.push_back(
-                    JoinPath(JoinPath(exeDir, "plugins/imagegl"), kPluginFileName));
+                    JoinPath(JoinPath(root, "plugins/imagegl"), kPluginFileName));
                 candidates.push_back(
-                    JoinPath(JoinPath(exeDir, "plugins"), kPluginFileName));
-                candidates.push_back(JoinPath(exeDir, kPluginFileName));
+                    JoinPath(JoinPath(root, "plugins"), kPluginFileName));
+                candidates.push_back(JoinPath(root, kPluginFileName));
+
+                if (!includeNested)
+                    return;
 
                 // <exe>/<bundle-dir>/plugins/imagegl/imagegl_plugin.dll
                 std::error_code ec;
-                for (std::filesystem::directory_iterator it(exeDir, ec), end;
+                for (std::filesystem::directory_iterator it(root, ec), end;
                     !ec && it != end; it.increment(ec))
                 {
                     std::error_code typeError;
@@ -741,8 +813,9 @@ namespace Application
             }
 
             std::vector<std::shared_ptr<PluginHostState>> BuildLegacyHosts(
-                const std::string& exeDir)
+                const PluginDiscoveryLayout& layout)
             {
+                const std::string& exeDir = layout.exeDir;
                 std::vector<std::shared_ptr<PluginHostState>> hosts;
                 std::string sandbox = EnvOrEmpty("IMAGEVIEWER_PLUGIN_SANDBOX");
                 if (sandbox.empty())
@@ -766,7 +839,10 @@ namespace Application
                     }
                     else
                     {
-                        AppendPluginCandidates(exeDir, candidates);
+                        if (layout.externalPlugins)
+                            AppendPluginCandidates(layout.pluginRoot, false,
+                                candidates);
+                        AppendPluginCandidates(exeDir, true, candidates);
                         for (const std::string& candidate : candidates)
                         {
                             if (FileExists(candidate))
@@ -797,6 +873,8 @@ namespace Application
             std::vector<std::shared_ptr<PluginHostState>> DiscoverHostStates()
             {
                 const std::string exeDir = ExecutableDir();
+                const PluginDiscoveryLayout layout =
+                    ResolveDiscoveryLayout(exeDir);
 
                 const std::string envManifest =
                     EnvOrEmpty("IMAGEVIEWER_PLUGIN_MANIFEST");
@@ -825,14 +903,24 @@ namespace Application
                             "plugin manifest not found: " + manifestPath));
                         return hosts;
                     }
-                    return BuildManifestHosts(manifestPath, exeDir);
+                    return BuildManifestHosts(manifestPath, exeDir, exeDir);
+                }
+
+                if (layout.externalPlugins)
+                {
+                    const std::string bundledManifest =
+                        JoinPath(JoinPath(layout.pluginRoot, "plugins"),
+                            "plugins.conf");
+                    if (FileExists(bundledManifest))
+                        return BuildManifestHosts(bundledManifest,
+                            layout.pluginRoot, exeDir);
                 }
 
                 const std::string defaultPath =
                     JoinPath(JoinPath(exeDir, "plugins"), "plugins.conf");
                 if (FileExists(defaultPath))
-                    return BuildManifestHosts(defaultPath, exeDir);
-                return BuildLegacyHosts(exeDir);
+                    return BuildManifestHosts(defaultPath, exeDir, exeDir);
+                return BuildLegacyHosts(layout);
             }
 
             std::shared_ptr<PluginHostState> SelectHostForOp(

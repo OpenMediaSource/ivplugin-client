@@ -84,6 +84,36 @@ int main()
         entries[1].priority != 10)
         return Fail("absolute path entry was parsed incorrectly");
 
+    {
+        // macOS app bundle layout: plugin assets resolve from the directory
+        // containing the .app, while sandbox= still resolves from Contents/MacOS.
+        const fs::path pluginRoot = tempRoot / "install";
+        const fs::path bundleManifest = pluginRoot / "plugins" / "plugins.conf";
+        fs::create_directories(bundleManifest.parent_path(), ec);
+        std::ofstream file(bundleManifest, std::ios::binary);
+        file << "[imagegl]\n"
+                "path=plugins/imagegl/libimagegl_plugin.dylib\n"
+                "sandbox=ivplugin-host\n"
+                "priority=15\n";
+    }
+    {
+        const fs::path pluginRoot = tempRoot / "install";
+        const fs::path bundleManifest = pluginRoot / "plugins" / "plugins.conf";
+        if (!Application::Plugins::ParsePluginManifest(bundleManifest.string(),
+                pluginRoot.string(), exeDir.string(), entries, issues, error))
+            return Fail("bundle-layout manifest was rejected");
+        if (!issues.empty() || entries.size() != 1)
+            return Fail("bundle-layout manifest produced unexpected entries");
+        const std::string expectedPlugin =
+            (pluginRoot / "plugins" / "imagegl" / "libimagegl_plugin.dylib")
+                .lexically_normal().string();
+        const std::string expectedSandbox =
+            (fs::path(exeDir) / "ivplugin-host").lexically_normal().string();
+        if (entries[0].modulePath != expectedPlugin ||
+            entries[0].sandboxPath != expectedSandbox)
+            return Fail("bundle-layout paths were resolved against wrong bases");
+    }
+
     std::string badManifest = (tempRoot / "bad.conf").string();
     {
         std::ofstream file(badManifest, std::ios::binary);

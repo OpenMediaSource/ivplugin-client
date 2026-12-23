@@ -83,14 +83,26 @@ down with it.
 Discovery order:
 
 1. `IMAGEVIEWER_PLUGIN_MANIFEST` (explicit path; missing/invalid is a diagnostic,
-   never a silent fallback);
-2. `<exeDir>/plugins/plugins.conf`;
-3. legacy single-plugin lookup when no manifest exists:
-   `IMAGEVIEWER_PLUGIN_DLL`, otherwise `IMAGEVIEWER_PLUGIN_DIR`, otherwise
-   `plugins/imagegl/`, `plugins/` and the application directory.
+   never a silent fallback; `path=`/`sandbox=` still resolve against `<exeDir>`);
+2. on macOS, when `<exeDir>` is an app bundle's `Contents/MacOS`, the sibling
+   layout `<app-parent>/plugins/plugins.conf` (plugins live beside the signed
+   `.app`, not inside it); its `path=` resolves against `<app-parent>` while
+   `sandbox=` still resolves against `<exeDir>`;
+3. `<exeDir>/plugins/plugins.conf`;
+4. legacy single-plugin lookup when no manifest exists: `IMAGEVIEWER_PLUGIN_DLL`,
+   otherwise `IMAGEVIEWER_PLUGIN_DIR`, otherwise `plugins/imagegl/`, `plugins/`
+   and the application directory. On macOS the external
+   `<app-parent>/plugins/imagegl/` candidates are tried before the in-bundle
+   locations.
 
-`plugins.conf` is line-oriented, comment lines start with `#` or `;`, and
-relative paths resolve against `<exeDir>`:
+Plugin file names are `imagegl_plugin.dll` (Windows),
+`libimagegl_plugin.so` (Linux) and `libimagegl_plugin.dylib` (macOS); the sandbox
+is `ivplugin-host.exe` on Windows and `ivplugin-host` elsewhere.
+
+`plugins.conf` is line-oriented, comment lines start with `#` or `;`. Relative
+`path=` values resolve against the plugin root (`<exeDir>`, or `<app-parent>` for
+the macOS external manifest); relative `sandbox=` values always resolve against
+`<exeDir>`:
 
 ```ini
 [imagegl]

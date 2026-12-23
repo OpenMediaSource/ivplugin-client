@@ -10,10 +10,13 @@
 //   priority=10
 //   op.scale=20
 //
-// Relative paths are resolved against the application directory (exeDir), the
-// same base used by the legacy plugin discovery. Unknown keys and invalid
-// numbers are reported as warnings; a section without a module path still
-// produces an entry with `error` set so the UI can show why it was rejected.
+// Relative paths are resolved against the base directory supplied by the
+// caller. The single-base overload keeps the original contract (everything is
+// relative to exeDir); macOS app bundles use the two-base overload so plugin
+// libraries can live beside the .app while the sandbox stays in Contents/MacOS.
+// Unknown keys and invalid numbers are reported as warnings; a section without
+// a module path still produces an entry with `error` set so the UI can show
+// why it was rejected.
 
 #include <cstdint>
 #include <map>
@@ -49,6 +52,14 @@ namespace Application
         // and per-section validation errors live on the returned entries.
         bool ParsePluginManifest(const std::string& path,
             const std::string& exeDir,
+            std::vector<PluginManifestEntry>& entries,
+            std::vector<PluginManifestIssue>& issues, std::string& error);
+
+        // Two-base form: path= resolves against pluginBaseDir and sandbox=
+        // against sandboxBaseDir. An absolute value is never rebased.
+        bool ParsePluginManifest(const std::string& path,
+            const std::string& pluginBaseDir,
+            const std::string& sandboxBaseDir,
             std::vector<PluginManifestEntry>& entries,
             std::vector<PluginManifestIssue>& issues, std::string& error);
     }
