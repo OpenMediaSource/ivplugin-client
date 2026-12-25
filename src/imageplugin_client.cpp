@@ -1,5 +1,6 @@
 #include "imageplugin_client.h"
 
+#include "imageplugin/ai.h"
 #include "imageplugin/configs.h"
 #include "imageplugin/host.h"
 #include "imageplugin/types.h"
@@ -564,6 +565,38 @@ namespace Application
                     static_cast<uint64_t>(dst);
             }
 
+            // Fixed-size manifest strings are NUL-terminated, but a peer may
+            // fill the array without one: stop at whichever comes first.
+            std::string FixedString(const char* text, size_t capacity)
+            {
+                size_t length = 0;
+                while (length < capacity && text[length] != '\0')
+                    ++length;
+                return std::string(text, length);
+            }
+
+            // AI ops take the same config struct whatever the opcode is, so one
+            // filler covers super-resolution, restore and denoise.
+            void FillAiConfig(IvpAiConfig& config, const AiParams& params)
+            {
+                std::memset(&config, 0, sizeof(config));
+                config.struct_size = sizeof(config);
+                config.enabled = 1;
+                config.backend = params.backend;
+                config.scale = params.scale;
+                // Tiling is the caller's: the plugin must not second-guess a
+                // tile edge that a job already committed to.
+                config.tile_size = 0;
+                config.overlap = params.overlap;
+                config.max_vram_mb = params.maxVramMb;
+                config.precision = params.precision;
+                config.warmup = params.warmup ? 1 : 0;
+                const size_t idBytes = params.modelId.size() < IVP_AI_MODEL_ID_MAX - 1
+                    ? params.modelId.size() : static_cast<size_t>(IVP_AI_MODEL_ID_MAX - 1);
+                std::memcpy(config.model_id, params.modelId.data(), idBytes);
+                config.model_id[idBytes] = '\0';
+            }
+
             // A host dropped by a transport failure cannot work again
             // (shutdownDone is sticky in the host runtime). Retire it so the
             // next operation respawns a fresh sandbox instead of returning
@@ -976,20 +1009,22 @@ namespace Application
                 return std::shared_ptr<PluginHostState>();
             }
 
-            // Query-class selection: the plugin that answers must advertise
-            // IVP_CAP_QUERY_PERF, so a round trip that can only fail is skipped.
-            std::shared_ptr<PluginHostState> SelectHostForPerf(
-                ImagePluginClientState* state, const std::string& pluginId,
+            // Query-class selection: the plugin that answers must advertise the
+            // query opcode, so a round trip that can only fail is skipped.
+            // `label` only shapes the failure text ("does not report <label>").
+            std::shared_ptr<PluginHostState> SelectHostForQuery(
+                ImagePluginClientState* state, uint32_t opcode,
+                const std::string& pluginId, const char* label,
                 std::string* failure)
             {
                 std::vector<std::shared_ptr<PluginHostState>> hosts =
                     SnapshotHosts(state);
                 std::stable_sort(hosts.begin(), hosts.end(),
-                    [](const std::shared_ptr<PluginHostState>& a,
+                    [opcode](const std::shared_ptr<PluginHostState>& a,
                         const std::shared_ptr<PluginHostState>& b)
                     {
-                        return EffectivePriority(*a, IVP_OP_QUERY_PERF) >
-                            EffectivePriority(*b, IVP_OP_QUERY_PERF);
+                        return EffectivePriority(*a, opcode) >
+                            EffectivePriority(*b, opcode);
                     });
 
                 std::string reasons;
@@ -1011,11 +1046,10 @@ namespace Application
                             AppendReason(reasons, host->id + ": " + why);
                         continue;
                     }
-                    if (!HasCapability(host->capabilities.load(),
-                            IVP_OP_QUERY_PERF))
+                    if (!HasCapability(host->capabilities.load(), opcode))
                     {
                         AppendReason(reasons, host->id +
-                            ": does not report performance");
+                            ": does not report " + label);
                         continue;
                     }
                     PublishHost(state, host);
@@ -1029,9 +1063,59 @@ namespace Application
                     else if (!pluginId.empty())
                         *failure = "unknown plugin '" + pluginId + "'";
                     else
-                        *failure = "no plugin reports performance";
+                        *failure = std::string("no plugin reports ") + label;
                 }
                 return std::shared_ptr<PluginHostState>();
+            }
+
+            std::shared_ptr<PluginHostState> SelectHostForPerf(
+                ImagePluginClientState* state, const std::string& pluginId,
+                std::string* failure)
+            {
+                return SelectHostForQuery(state, IVP_OP_QUERY_PERF, pluginId,
+                    "performance", failure);
+            }
+
+            // One AI tile end to end: pick the sandbox that advertises the
+            // opcode, describe the two RGBA8 buffers and invoke. No timeout
+            // override: the first tile of a session pays model load and graph
+            // initialisation, which the host's default covers.
+            bool InvokeAiTile(ImagePluginClientState* state, uint32_t opcode,
+                const char* label, const unsigned char* rgba, int width,
+                int height, unsigned char* out, int dstWidth, int dstHeight,
+                const AiParams& params, std::string& error)
+            {
+                std::string reason;
+                std::shared_ptr<PluginHostState> hostState =
+                    SelectHostForOp(state, opcode, &reason);
+                if (hostState == nullptr)
+                {
+                    error = reason.empty()
+                        ? std::string(label) + " plugin unavailable" : reason;
+                    SetClientError(state, error);
+                    return false;
+                }
+                if (rgba == nullptr || out == nullptr)
+                {
+                    error = "invalid buffer";
+                    return false;
+                }
+
+                IvpAiConfig config{};
+                FillAiConfig(config, params);
+
+                IvpHostBuffer buffers[2];
+                if (!FillRgbaBuffer(buffers[0], IVP_ROLE_INPUT, rgba, width,
+                        height) ||
+                    !FillRgbaBuffer(buffers[1], IVP_ROLE_OUTPUT, out, dstWidth,
+                        dstHeight))
+                {
+                    error = "invalid dimensions";
+                    return false;
+                }
+
+                return InvokeOp(state, hostState, opcode, IVP_CONFIG_AI, &config,
+                    sizeof(config), buffers, 0, error);
             }
 
         } // namespace
@@ -1781,6 +1865,138 @@ namespace Application
                         *reason = "format pair failed earlier in this session";
                     return false;
                 }
+            }
+            return true;
+        }
+
+        bool ImagePluginClient::AiSuperres(const unsigned char* rgba, int width,
+            int height, unsigned char* out, int dstWidth, int dstHeight,
+            const AiParams& params, std::string& error)
+        {
+            if (!Initialize())
+            {
+                error = LastError().empty() ? "AI plugin unavailable"
+                    : LastError();
+                return false;
+            }
+            return InvokeAiTile(state_, IVP_OP_AI_SUPERRES, "AI super-resolution",
+                rgba, width, height, out, dstWidth, dstHeight, params, error);
+        }
+
+        bool ImagePluginClient::AiDenoise(const unsigned char* rgba, int width,
+            int height, unsigned char* out, const AiParams& params,
+            std::string& error)
+        {
+            if (!Initialize())
+            {
+                error = LastError().empty() ? "AI plugin unavailable"
+                    : LastError();
+                return false;
+            }
+            return InvokeAiTile(state_, IVP_OP_AI_DENOISE, "AI denoise", rgba,
+                width, height, out, width, height, params, error);
+        }
+
+        bool ImagePluginClient::QueryAiModels(std::vector<AiModelInfo>& models,
+            std::string& error, uint32_t opcodeFilter, bool includeUnavailable,
+            const std::string& pluginId)
+        {
+            models.clear();
+            error.clear();
+            if (state_ == nullptr)
+            {
+                error = "image plugin is not available";
+                return false;
+            }
+
+            std::string reason;
+            std::shared_ptr<PluginHostState> hostState = SelectHostForQuery(
+                state_, IVP_OP_QUERY_MODELS, pluginId, "AI models", &reason);
+            if (hostState == nullptr)
+            {
+                error = reason.empty() ? std::string("no plugin reports AI models")
+                                       : reason;
+                return false;
+            }
+
+            IvpQueryModelsConfig config{};
+            config.struct_size = sizeof(config);
+            config.opcode_filter = opcodeFilter;
+            config.flags = includeUnavailable
+                ? static_cast<uint32_t>(IVP_MODELS_QUERY_INCLUDE_UNAVAILABLE)
+                : 0u;
+
+            // The blob is bounded by the contract (IVP_AI_MAX_MODELS records),
+            // so the capacity is a constant instead of a caller-supplied size.
+            const size_t capacity = IVP_AI_MODELS_BYTES(IVP_AI_MAX_MODELS);
+            std::vector<unsigned char> storage(capacity, 0);
+            IvpHostBuffer buffers[1]{};
+            if (!FillBuffer(buffers[0], IVP_ROLE_OUTPUT, nullptr, storage.data(),
+                    capacity, 1, 1, IVP_FORMAT_BYTES, 0, 1))
+            {
+                error = "failed to describe the model manifest buffer";
+                return false;
+            }
+
+            if (!InvokeOp(state_, hostState, IVP_OP_QUERY_MODELS,
+                    IVP_CONFIG_QUERY_MODELS, &config, sizeof(config), buffers, 0,
+                    error, 1))
+            {
+                return false;
+            }
+
+            const size_t written = static_cast<size_t>(buffers[0].desc.size);
+            if (written < sizeof(IvpAiModelHeader) || written > capacity)
+            {
+                error = "plugin returned a malformed model manifest";
+                return false;
+            }
+
+            IvpAiModelHeader header{};
+            std::memcpy(&header, storage.data(), sizeof(header));
+            if (header.magic != IVP_AI_MODELS_MAGIC)
+            {
+                error = "plugin returned a model manifest with a wrong magic";
+                return false;
+            }
+            if (header.version != IVP_AI_MODELS_VERSION)
+            {
+                error = "model manifest version " +
+                    std::to_string(header.version) + " is not supported";
+                return false;
+            }
+
+            // A record may grow in a later SDK; walk with the stride the header
+            // advertises so an older host still reads what it understands.
+            const size_t recordStride = header.record_size >= sizeof(IvpAiModelInfo)
+                ? static_cast<size_t>(header.record_size)
+                : sizeof(IvpAiModelInfo);
+            size_t offset = sizeof(IvpAiModelHeader);
+            uint32_t count = 0;
+            while (count < header.record_count &&
+                offset + sizeof(IvpAiModelInfo) <= written)
+            {
+                IvpAiModelInfo record{};
+                std::memcpy(&record, storage.data() + offset, sizeof(record));
+                offset += recordStride;
+                ++count;
+
+                AiModelInfo info;
+                info.id = FixedString(record.id, sizeof(record.id));
+                info.name = FixedString(record.name, sizeof(record.name));
+                info.version = FixedString(record.version, sizeof(record.version));
+                info.license = FixedString(record.license, sizeof(record.license));
+                info.opMask = record.op_mask;
+                info.backendMask = record.backend_mask;
+                info.scale = record.scale;
+                info.tileSize = record.tile_size;
+                info.overlap = record.overlap;
+                info.weightBytes = record.weight_bytes;
+                info.vramBytes = record.vram_bytes;
+                info.installed = (record.flags & IVP_AI_MODEL_FLAG_INSTALLED) != 0;
+                info.usable = (record.flags & IVP_AI_MODEL_FLAG_AVAILABLE) != 0;
+                info.reason = FixedString(record.reason, sizeof(record.reason));
+                models.push_back(std::move(info));
             }
             return true;
         }

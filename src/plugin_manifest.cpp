@@ -75,6 +75,17 @@ namespace Application
             else if (key == "sdr2hdr") opcode = IVP_OP_SDR2HDR;
             else if (key == "hdr2sdr") opcode = IVP_OP_HDR2SDR;
             else if (key == "query_perf") opcode = IVP_OP_QUERY_PERF;
+            // AI operations (SDK 1.5.0). They are separate opcodes on purpose:
+            // sharing IVP_OP_SCALE / IVP_OP_DENOISE would let a priority tie
+            // hand an Anime4K request to the inference plugin.
+            else if (key == "ai_superres") opcode = IVP_OP_AI_SUPERRES;
+            else if (key == "ai_restore") opcode = IVP_OP_AI_RESTORE;
+            else if (key == "ai_denoise") opcode = IVP_OP_AI_DENOISE;
+            else if (key == "ai_matting") opcode = IVP_OP_AI_MATTING;
+            else if (key == "ai_inpaint") opcode = IVP_OP_AI_INPAINT;
+            else if (key == "ai_segment") opcode = IVP_OP_AI_SEGMENT;
+            else if (key == "ai_caption") opcode = IVP_OP_AI_CAPTION;
+            else if (key == "query_models") opcode = IVP_OP_QUERY_MODELS;
             else return false;
             return true;
         }

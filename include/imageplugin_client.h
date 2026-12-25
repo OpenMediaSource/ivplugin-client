@@ -179,6 +179,46 @@ namespace Application
             int srcStride = 0;
         };
 
+        // ---- AI operations (SDK 1.5.0) --------------------------------------
+        //
+        // The plugin runs exactly one tile per invoke and never loops over a
+        // whole image: tiling, progress and cancellation belong to the caller
+        // (ImageViewer drives them from ai_job). These wrappers therefore
+        // describe a tile, and the width/height they take are the *padded*
+        // tile's, i.e. what the caller already extended by AiParams::overlap.
+        struct AiParams
+        {
+            // Empty lets the plugin pick the first installed model for the op.
+            std::string modelId;
+            int scale = 0;       // super-resolution factor; 0 = model default
+            int overlap = 0;     // padding per side; 0 = model default
+            int backend = IVP_AI_BACKEND_AUTO;
+            int precision = IVP_AI_PRECISION_AUTO;
+            int maxVramMb = 0;
+            bool warmup = false;
+        };
+
+        // One row of IVP_OP_QUERY_MODELS. `reason` explains why a model cannot
+        // run here (weights missing, no backend for it in this build) and is
+        // empty when `usable` is true.
+        struct AiModelInfo
+        {
+            std::string id;
+            std::string name;
+            std::string version;
+            std::string license;
+            uint32_t opMask = 0;
+            uint32_t backendMask = 0;
+            int32_t scale = 0;
+            uint32_t tileSize = 0;
+            uint32_t overlap = 0;
+            uint64_t weightBytes = 0;
+            uint64_t vramBytes = 0;
+            bool installed = false;
+            bool usable = false;
+            std::string reason;
+        };
+
         class ImagePluginClient
         {
         public:
@@ -275,6 +315,31 @@ namespace Application
             // opcode 0 this behaves like AllocateArena().
             unsigned char* AllocateArenaFor(uint32_t opcode, size_t bytes);
             void ReleaseArena(unsigned char* ptr);
+
+            // AI super-resolution of one padded tile (IVP_OP_AI_SUPERRES).
+            // RGBA8 in, RGBA8 out at dstWidth x dstHeight, which must be
+            // `scale` times the input tile. Returns false when no model is
+            // installed for the op or the build has no inference engine; the
+            // caller has no CPU fallback, so this is a job-fatal failure.
+            bool AiSuperres(const unsigned char* rgba, int width, int height,
+                unsigned char* out, int dstWidth, int dstHeight,
+                const AiParams& params, std::string& error);
+
+            // AI denoise of one padded tile (IVP_OP_AI_DENOISE): RGBA8 in and
+            // out at the same size.
+            bool AiDenoise(const unsigned char* rgba, int width, int height,
+                unsigned char* out, const AiParams& params,
+                std::string& error);
+
+            // Installed-model manifest (IVP_OP_QUERY_MODELS). An empty
+            // `pluginId` asks the highest-priority plugin that advertises the
+            // query. With `includeUnavailable` false the result only lists
+            // models this installation can actually run. Like QueryPerf this is
+            // an ordinary invoke, so call it from a worker, not the UI thread.
+            bool QueryAiModels(std::vector<AiModelInfo>& models,
+                std::string& error, uint32_t opcodeFilter = 0,
+                bool includeUnavailable = true,
+                const std::string& pluginId = std::string());
 
             // No-ops kept for parity with the old ImageGL reset calls.
             void ResetScale();
